@@ -413,16 +413,21 @@ static int gve_tx_alloc_ring_dqo(struct gve_priv *priv,
 
 	/* Only alloc xsk pool for XDP queues */
 	if (idx >= cfg->qcfg->num_queues && cfg->num_xdp_rings) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,18,0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7,0,0)
 		tx->dqo.xsk_reorder_queue =
-			kvcalloc(tx->dqo.complq_mask + 1,
-				 sizeof(tx->dqo.xsk_reorder_queue[0]),
-				 GFP_KERNEL);
+			kvzalloc_objs(tx->dqo.xsk_reorder_queue[0],
+				      tx->dqo.complq_mask + 1);
+#else
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,18,0)
+		tx->dqo.xsk_reorder_queue = kvcalloc(tx->dqo.complq_mask + 1,
+						     sizeof(*tx->dqo.xsk_reorder_queue),
+						     GFP_KERNEL);
 #else /* LINUX_VERSION_CODE >= KERNEL_VERSION(4,18,0) */
 		tx->dqo.xsk_reorder_queue = kcalloc(tx->dqo.complq_mask + 1,
-						    sizeof(tx->dqo.xsk_reorder_queue[0]),
+						    sizeof(*tx->dqo.xsk_reorder_queue),
 						    GFP_KERNEL);
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(4,18,0) */
+#endif
 		if (!tx->dqo.xsk_reorder_queue)
 			goto err;
 	}

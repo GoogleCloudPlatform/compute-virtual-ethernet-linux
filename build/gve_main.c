@@ -142,15 +142,21 @@ static int gve_alloc_flow_rule_caches(struct gve_priv *priv)
 		return -ENOMEM;
 	}
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,18,0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7,0,0)
 	flow_rules_cache->rule_ids_cache =
-		kvcalloc(GVE_FLOW_RULE_IDS_CACHE_SIZE, sizeof(*flow_rules_cache->rule_ids_cache),
-			 GFP_KERNEL);
+		kvzalloc_objs(*flow_rules_cache->rule_ids_cache,
+			      GVE_FLOW_RULE_IDS_CACHE_SIZE);
+#else
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,18,0)
+	flow_rules_cache->rule_ids_cache = kvcalloc(GVE_FLOW_RULE_IDS_CACHE_SIZE,
+						    sizeof(*flow_rules_cache->rule_ids_cache),
+						    GFP_KERNEL);
 #else /* LINUX_VERSION_CODE >= KERNEL_VERSION(4,18,0) */
 	flow_rules_cache->rule_ids_cache = kcalloc(GVE_FLOW_RULE_IDS_CACHE_SIZE,
 						   sizeof(*flow_rules_cache->rule_ids_cache),
 						   GFP_KERNEL);
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(4,18,0) */
+#endif
 	if (!flow_rules_cache->rule_ids_cache) {
 		dev_err(&priv->pdev->dev, "Cannot alloc flow rule ids cache\n");
 		err = -ENOMEM;
@@ -200,9 +206,14 @@ static int gve_alloc_rss_config_cache(struct gve_priv *priv)
 	if (!rss_config->hash_key)
 		return -ENOMEM;
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7,0,0)
+	rss_config->hash_lut = kzalloc_objs(rss_config->hash_lut[0],
+					    priv->rss_lut_size);
+#else
 	rss_config->hash_lut = kcalloc(priv->rss_lut_size,
-				       sizeof(rss_config->hash_lut[0]),
+				       sizeof(*rss_config->hash_lut),
 				       GFP_KERNEL);
+#endif
 	if (!rss_config->hash_lut)
 		goto free_rss_key_cache;
 
@@ -876,8 +887,7 @@ static int gve_alloc_control_plane_resources(struct gve_priv *priv)
 
 	if (!gve_is_gqi(priv)) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7,0,0)
-		priv->ptype_lut_dqo = kvzalloc_obj(*priv->ptype_lut_dqo,
-						   GFP_KERNEL);
+		priv->ptype_lut_dqo = kvzalloc_obj(*priv->ptype_lut_dqo);
 #else
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4,18,0)
 		priv->ptype_lut_dqo = kvzalloc(sizeof(*priv->ptype_lut_dqo),
