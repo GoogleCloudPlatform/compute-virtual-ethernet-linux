@@ -87,12 +87,14 @@ identifier netdev, info, priv;
 static int gve_get_ts_info(struct net_device *netdev,
 			   struct kernel_ethtool_ts_info *info)
 {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,9,0)
 	struct gve_priv *priv = netdev_priv(netdev);
++#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,9,0) */
 
 	ethtool_op_get_ts_info(netdev, info);
 
 +#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,9,0)
-	if (priv->nic_timestamp_supported) {
+	if (gve_is_clock_enabled(priv)) {
 		...
 	}
 +#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,9,0) */
