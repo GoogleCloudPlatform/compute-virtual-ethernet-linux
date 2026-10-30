@@ -1237,9 +1237,12 @@ static int gve_get_ts_info(struct net_device *netdev
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,11,0) || RHEL_VERSION_GTE(9,6) */
 			   )
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,9,0)
 	struct gve_priv *priv = netdev_priv(netdev);
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,9,0) */
 
 	ethtool_op_get_ts_info(netdev, info);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,9,0)
 
 	if (gve_is_clock_enabled(priv)) {
 		info->so_timestamping |= SOF_TIMESTAMPING_RX_HARDWARE |
@@ -1251,6 +1254,7 @@ static int gve_get_ts_info(struct net_device *netdev
 		if (priv->ptp)
 			info->phc_index = ptp_clock_index(priv->ptp->clock);
 	}
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,9,0) */
 
 	return 0;
 }
