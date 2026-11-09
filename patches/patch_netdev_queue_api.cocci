@@ -20,15 +20,6 @@ identifier dev;
 +#endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0)) */
 
 @@
-@@
-+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0))
-static void gve_turnup_and_check_status(struct gve_priv *priv)
-{
-...
-}
-+#endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0)) */
-
-@@
 parameter P1, P2, P3, P4;
 @@
 +#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0))
