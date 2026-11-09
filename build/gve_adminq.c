@@ -980,9 +980,12 @@ static void gve_enable_supported_features(struct gve_priv *priv,
 			 "BUFFER SIZES device option enabled with max_rx_buffer_size of %u, header_buf_size of %u.\n",
 			 priv->max_rx_buffer_size, priv->header_buf_size);
 		if (gve_is_dqo(priv) &&
-		    priv->max_rx_buffer_size > GVE_DEFAULT_RX_BUFFER_SIZE)
-			priv->rx_cfg.packet_buffer_size =
-				priv->max_rx_buffer_size;
+		    priv->max_rx_buffer_size > GVE_DEFAULT_RX_BUFFER_SIZE) {
+			priv->rx_cfg.packet_buffer_size = priv->max_rx_buffer_size;
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(6,8,0))
+			priv->ethtool_flags |= BIT(GVE_PRIV_FLAGS_ENABLE_MAX_RX_BUFFER_SIZE);
+#endif /* LINUX_VERSION_CODE < KERNEL_VERSION(6,8,0) */
+		}
 	}
 
 	/* Read and store ring size ranges given by device */

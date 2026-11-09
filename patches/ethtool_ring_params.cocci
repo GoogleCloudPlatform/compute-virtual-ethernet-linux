@@ -345,3 +345,21 @@ int gve_rx_dqo(...)
 	}
 ...
 }
+
+
+@ init_max_rx_buffer_size_priv_flag @
+identifier priv;
+@@
+		if (gve_is_dqo(priv) &&
+		    priv->max_rx_buffer_size > GVE_DEFAULT_RX_BUFFER_SIZE)
+-			priv->rx_cfg.packet_buffer_size =
+-				priv->max_rx_buffer_size;
++		{
++			priv->rx_cfg.packet_buffer_size =
++				priv->max_rx_buffer_size;
++#if (LINUX_VERSION_CODE < KERNEL_VERSION(6,8,0))
++			priv->ethtool_flags |=
++				BIT(GVE_PRIV_FLAGS_ENABLE_MAX_RX_BUFFER_SIZE);
++#endif /* LINUX_VERSION_CODE < KERNEL_VERSION(6,8,0) */
++		}
+
