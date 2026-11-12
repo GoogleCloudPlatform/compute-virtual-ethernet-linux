@@ -188,11 +188,11 @@ int gve_alloc_qpl_page_dqo(struct gve_rx_ring *rx,
 
 	/* The page already has 1 ref. */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0)
-	page_ref_add(buf_state->page_info.page, INT_MAX - 1);
+	page_ref_add(buf_state->page_info.page, USHRT_MAX - 1);
 #else /* LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0) */
-	atomic_add(INT_MAX - 1, &buf_state->page_info.page->_count);
+	atomic_add(USHRT_MAX - 1, &buf_state->page_info.page->_count);
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0) */
-	buf_state->page_info.pagecnt_bias = INT_MAX;
+	buf_state->page_info.pagecnt_bias = USHRT_MAX;
 
 	return 0;
 }
@@ -266,11 +266,11 @@ int gve_alloc_page_dqo(struct gve_rx_ring *rx,
 
 	/* The page already has 1 ref. */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0)
-	page_ref_add(buf_state->page_info.page, INT_MAX - 1);
+	page_ref_add(buf_state->page_info.page, USHRT_MAX - 1);
 #else /* LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0) */
-	atomic_add(INT_MAX - 1, &buf_state->page_info.page->_count);
+	atomic_add(USHRT_MAX - 1, &buf_state->page_info.page->_count);
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0) */
-	buf_state->page_info.pagecnt_bias = INT_MAX;
+	buf_state->page_info.pagecnt_bias = USHRT_MAX;
 
 	return 0;
 }

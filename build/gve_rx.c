@@ -183,11 +183,11 @@ static void gve_setup_rx_buffer(struct gve_rx_ring *rx,
 	*slot_addr = cpu_to_be64(addr);
 	/* The page already has 1 ref */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0)
-	page_ref_add(page, INT_MAX - 1);
+	page_ref_add(page, USHRT_MAX - 1);
 #else /* LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0) */
-	atomic_add(INT_MAX - 1, &page->_count);
+	atomic_add(USHRT_MAX - 1, &page->_count);
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0) */
-	page_info->pagecnt_bias = INT_MAX;
+	page_info->pagecnt_bias = USHRT_MAX;
 }
 
 static int gve_rx_alloc_buffer(struct gve_priv *priv, struct device *dev,
@@ -273,11 +273,11 @@ static int gve_rx_prefill_pages(struct gve_rx_ring *rx,
 
 			/* The page already has 1 ref. */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0)
-			page_ref_add(page, INT_MAX - 1);
+			page_ref_add(page, USHRT_MAX - 1);
 #else /* LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0) */
-			atomic_add(INT_MAX - 1, &page->_count);
+			atomic_add(USHRT_MAX - 1, &page->_count);
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0) */
-			rx->qpl_copy_pool[j].pagecnt_bias = INT_MAX;
+			rx->qpl_copy_pool[j].pagecnt_bias = USHRT_MAX;
 		}
 	}
 
