@@ -2158,6 +2158,16 @@ static int gve_verify_xdp_configuration(struct net_device *dev,
 	struct gve_priv *priv = netdev_priv(dev);
 	u16 max_xdp_mtu;
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,3,0)) || defined(KUNIT_KERNEL) || RHEL_VERSION_GTE(9,4)
+	if (!(dev->xdp_features & NETDEV_XDP_ACT_BASIC)) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,12,0)
+		NL_SET_ERR_MSG_MOD(extack,
+				   "XDP is not supported on this queue format.");
+#endif /* LINUX_VERSION_CODE < KERNEL_VERSION(4,12,0) */
+		return -EOPNOTSUPP;
+	}
+#endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(6,3,0)) || defined(KUNIT_KERNEL) || RHEL_VERSION_GTE(9,4) */
+
 	if (dev->features & NETIF_F_GRO_HW) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4,12,0)
 		NL_SET_ERR_MSG_MOD(extack,

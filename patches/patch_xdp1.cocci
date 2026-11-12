@@ -567,6 +567,15 @@ xdp_features_clear_redirect_target_locked(args);
 +xdp_features_clear_redirect_target(args);
 +#endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(6,3,0)) || RHEL_RELEASE_CODE >= RHEL_RELEASE_VERSION(9,4) */
 
+@@
+expression dev;
+@@
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,3,0)) || defined(KUNIT_KERNEL) || RHEL_VERSION_GTE(9,4)
+if (!(dev->xdp_features & NETDEV_XDP_ACT_BASIC)) {
+	...
+}
++#endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(6,3,0)) || defined(KUNIT_KERNEL) || RHEL_VERSION_GTE(9,4) */
+
 @add_xdp_qfmt_vefify@
 parameter list args;
 identifier dev;
