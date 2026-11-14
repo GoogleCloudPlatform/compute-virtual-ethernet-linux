@@ -886,13 +886,13 @@ struct gve_ctrl_ops {
 	int (*setup_mgmt_irq)(struct gve_priv *priv);
 	void (*teardown_mgmt_irq)(struct gve_priv *priv);
 	int (*get_ptype_map)(struct gve_priv *priv);
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0) || RHEL_VERSION_GTE(9,5))
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0) || RHEL_VERSION_GTE(9,5) || SUSE_VERSION_GTE(15, 6))
 	int (*configure_rss)(struct gve_priv *priv,
 			     struct ethtool_rxfh_param *param);
-#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0) || RHEL_VERSION_GTE(9,5) */
+#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0) || RHEL_VERSION_GTE(9,5) || SUSE_VERSION_GTE(15, 6) */
 	int(*configure_rss)(struct gve_priv *priv, const u32 *indir,
 			    const u8 *hash_key, const u8 hfunc);
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0) || RHEL_VERSION_GTE(9,5) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0) || RHEL_VERSION_GTE(9,5) || SUSE_VERSION_GTE(15, 6) */
 	int (*setup_stats_report)(struct gve_priv *priv,
 				  u64 stats_report_len,
 				  dma_addr_t stats_report_addr,
@@ -1426,11 +1426,11 @@ void gve_rx_free_rings_gqi(struct gve_priv *priv,
 void gve_rx_start_ring_gqi(struct gve_priv *priv, int idx);
 void gve_rx_stop_ring_gqi(struct gve_priv *priv, int idx);
 bool gve_header_split_supported(const struct gve_priv *priv);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) || UBUNTU_VERSION_CODE >= UBUNTU_VERSION(5, 15, 0, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) || UBUNTU_VERSION_CODE >= UBUNTU_VERSION(5, 15, 0, 0) || SUSE_VERSION_GTE(15, 5)
 int gve_set_rx_buf_len_config(struct gve_priv *priv, u32 rx_buf_len,
 			      struct netlink_ext_ack *extack,
 			      struct gve_rx_alloc_rings_cfg *rx_alloc_cfg);
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) || UBUNTU_VERSION_CODE >= UBUNTU_VERSION(5, 15, 0, 0) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) || UBUNTU_VERSION_CODE >= UBUNTU_VERSION(5, 15, 0, 0) || SUSE_VERSION_GTE(15, 5) */
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0))
 int gve_set_hsplit_config(struct gve_priv *priv, u8 tcp_data_split,
 			  struct gve_rx_alloc_rings_cfg *rx_alloc_cfg);

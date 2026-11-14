@@ -78,11 +78,11 @@ static int gve_xdp_tx_dqo(...)
 
 @@
 @@
-+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0) || RHEL_VERSION_GTE(9,6)
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0) || RHEL_VERSION_GTE(9,6) || SUSE_VERSION_GTE(15, 7)
 xsk_buff_dma_sync_for_cpu(xdp);
-+#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0) || RHEL_VERSION_GTE(9,6) */
++#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0) || RHEL_VERSION_GTE(9,6) || SUSE_VERSION_GTE(15, 7) */
 + xsk_buff_dma_sync_for_cpu(xdp, rx->xsk_pool);
-+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0) || RHEL_VERSION_GTE(9,6) */
++#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0) || RHEL_VERSION_GTE(9,6) || SUSE_VERSION_GTE(15, 7) */
 
 @ assign @
 identifier xprog, xdp;

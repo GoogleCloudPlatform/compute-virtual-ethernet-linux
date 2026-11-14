@@ -534,11 +534,11 @@ int gve_napi_poll(struct napi_struct *napi, int budget)
 		if (block->rx)
 			reschedule |= gve_rx_work_pending(block->rx);
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,7,0) || RHEL_VERSION_GTE(9,4) || (RHEL_VERSION_GTE(8,10) && RHEL_VERSION_LT(9,0))
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,7,0) || RHEL_VERSION_GTE(9,4) || (RHEL_VERSION_GTE(8,10) && RHEL_VERSION_LT(9,0)) || SUSE_VERSION_GTE(15, 6)
 		if (reschedule && napi_schedule(napi))
-#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,7,0) || RHEL_VERSION_GTE(9,4) || (RHEL_VERSION_GTE(8,10) && RHEL_VERSION_LT(9,0)) */
+#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,7,0) || RHEL_VERSION_GTE(9,4) || (RHEL_VERSION_GTE(8,10) && RHEL_VERSION_LT(9,0)) || SUSE_VERSION_GTE(15, 6) */
 			if (reschedule && napi_reschedule(napi))
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,7,0) || RHEL_VERSION_GTE(9,4) || (RHEL_VERSION_GTE(8,10) && RHEL_VERSION_LT(9,0)) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,7,0) || RHEL_VERSION_GTE(9,4) || (RHEL_VERSION_GTE(8,10) && RHEL_VERSION_LT(9,0)) || SUSE_VERSION_GTE(15, 6) */
 				iowrite32be(GVE_IRQ_MASK, irq_doorbell);
 	}
 	return work_done;
@@ -2248,7 +2248,7 @@ static int gve_xdp(struct net_device *dev, struct netdev_bpf *xdp)
 }
 #endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(5,14,0)) || defined(KUNIT_KERNEL) */
 
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0) || RHEL_VERSION_GTE(9,5))
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0) || RHEL_VERSION_GTE(9,5) || SUSE_VERSION_GTE(15, 6))
 int gve_init_rss_config(struct gve_priv *priv, u16 num_queues)
 {
 	const struct gve_ctrl_ops *ops = priv->ctrl_ops;
@@ -2269,7 +2269,7 @@ int gve_init_rss_config(struct gve_priv *priv, u16 num_queues)
 
 	return ops->configure_rss(priv, &rxfh);
 }
-#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0) || RHEL_VERSION_GTE(9,5) */
+#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0) || RHEL_VERSION_GTE(9,5) || SUSE_VERSION_GTE(15, 6) */
 int gve_init_rss_config(struct gve_priv *priv, u16 num_queues) {
 	struct gve_rss_config *rss_config = &priv->rss_config;
 	u16 i;
@@ -2284,7 +2284,7 @@ int gve_init_rss_config(struct gve_priv *priv, u16 num_queues) {
 
 	return gve_adminq_configure_rss(priv, NULL, NULL, ETH_RSS_HASH_TOP);
 }
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0) || RHEL_VERSION_GTE(9,5) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0) || RHEL_VERSION_GTE(9,5) || SUSE_VERSION_GTE(15, 6) */
 
 int gve_flow_rules_reset(struct gve_priv *priv)
 {
@@ -2606,7 +2606,7 @@ bool gve_header_split_supported(const struct gve_priv *priv)
 		priv->queue_format == GVE_DQO_RDA_FORMAT && !priv->xdp_prog;
 }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) || UBUNTU_VERSION_CODE >= UBUNTU_VERSION(5, 15, 0, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) || UBUNTU_VERSION_CODE >= UBUNTU_VERSION(5, 15, 0, 0) || SUSE_VERSION_GTE(15, 5)
 int gve_set_rx_buf_len_config(struct gve_priv *priv, u32 rx_buf_len,
 			      struct netlink_ext_ack *extack,
 			      struct gve_rx_alloc_rings_cfg *rx_alloc_cfg)
@@ -2644,7 +2644,7 @@ int gve_set_rx_buf_len_config(struct gve_priv *priv, u32 rx_buf_len,
 
 	return 0;
 }
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) || UBUNTU_VERSION_CODE >= UBUNTU_VERSION(5, 15, 0, 0) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) || UBUNTU_VERSION_CODE >= UBUNTU_VERSION(5, 15, 0, 0) || SUSE_VERSION_GTE(15, 5) */
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0))
 int gve_set_hsplit_config(struct gve_priv *priv, u8 tcp_data_split,
@@ -2845,7 +2845,7 @@ static const struct net_device_ops gve_netdev_ops = {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6,6,0)
 	.ndo_hwtstamp_get	=	gve_get_ts_config,
 	.ndo_hwtstamp_set	=	gve_set_ts_config,
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5,15,0) || RHEL_VERSION_GTE(9, 0)
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5,15,0) || RHEL_VERSION_GTE(9, 0) || SUSE_VERSION_GTE(15, 5)
 	.ndo_eth_ioctl = gve_eth_ioctl,
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5,9,0)
 	
@@ -3074,7 +3074,7 @@ static void gve_set_mac(struct gve_priv *priv)
 	u8 *mac;
 
 	mac = device_info->mac;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,15,0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,15,0) || SUSE_VERSION_GTE(15, 5)
 	eth_hw_addr_set(priv->dev, mac);
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(3,14,0)
 	ether_addr_copy(priv->dev->dev_addr, mac);
