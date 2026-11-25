@@ -5,11 +5,11 @@
  */
 
 #include "gve_linux_version.h"
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2)
 #include <net/netdev_lock.h>
-#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
+#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2) */
 #include <linux/rtnetlink.h>
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2) */
 #include "gve.h"
 #include "gve_adminq.h"
 #include "gve_dqo.h"
@@ -245,11 +245,11 @@ gve_get_ethtool_stats(struct net_device *netdev,
 	int ring;
 	int i, j;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2)
 	netdev_assert_locked(netdev);
-#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
+#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2) */
 	ASSERT_RTNL();
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2) */
 
 	priv = netdev_priv(netdev);
 	num_tx_queues = gve_num_tx_queues(priv);
