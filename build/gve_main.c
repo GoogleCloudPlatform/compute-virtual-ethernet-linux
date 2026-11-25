@@ -22,11 +22,11 @@
 #include <linux/sched.h>
 #include <linux/timer.h>
 #include <linux/workqueue.h>
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2)
 #include <net/netdev_lock.h>
-#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
+#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2) */
 #include <linux/rtnetlink.h>
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2) */
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0))
 #include <net/netdev_queues.h>
 #endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0)) */
@@ -1740,11 +1740,11 @@ static void gve_handle_link_status(struct gve_priv *priv)
 {
 	bool link_up;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2)
 	netdev_assert_locked(priv->dev);
-#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
+#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2) */
 	ASSERT_RTNL();
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2) */
 
 	if (!gve_get_napi_enabled(priv))
 		return;
@@ -2390,11 +2390,11 @@ static void gve_turndown(struct gve_priv *priv)
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0) */
 		}
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2)
 		napi_disable_locked(&block->napi);
-#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) */
+#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) */
 		napi_disable(&block->napi);
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) */
 	}
 	for (idx = 0; idx < priv->rx_cfg.num_queues; idx++) {
 		int ntfy_idx = gve_rx_idx_to_ntfy(priv, idx);
@@ -2407,11 +2407,11 @@ static void gve_turndown(struct gve_priv *priv)
 		netif_queue_set_napi(priv->dev, idx, NETDEV_QUEUE_TYPE_RX,
 				     NULL);
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0) */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2)
 		napi_disable_locked(&block->napi);
-#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) */
+#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) */
 		napi_disable(&block->napi);
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) */
 	}
 
 	/* Stop tx queues */
@@ -2445,11 +2445,11 @@ static void gve_turnup(struct gve_priv *priv)
 		if (!gve_tx_was_added_to_block(priv, idx))
 			continue;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2)
 		napi_enable_locked(&block->napi);
-#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) */
+#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) */
 		napi_enable(&block->napi);
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) */
 
 		if (idx < priv->tx_cfg.num_queues) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0)
@@ -2480,11 +2480,11 @@ static void gve_turnup(struct gve_priv *priv)
 		if (!gve_rx_was_added_to_block(priv, idx))
 			continue;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2)
 		napi_enable_locked(&block->napi);
-#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) */
+#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) */
 		napi_enable(&block->napi);
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0)
 		netif_queue_set_napi(priv->dev, idx, NETDEV_QUEUE_TYPE_RX,
 				     &block->napi);
@@ -2877,14 +2877,14 @@ static void gve_handle_reset(struct gve_priv *priv)
 
 	if (gve_get_do_reset(priv)) {
 		rtnl_lock();
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2)
 		netdev_lock(priv->dev);
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2) */
 		if (gve_get_do_reset(priv))
 			gve_reset(priv, false);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2)
 		netdev_unlock(priv->dev);
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2) */
 		rtnl_unlock();
 	}
 }
@@ -2982,18 +2982,18 @@ static void gve_service_task(struct work_struct *work)
 	/* Serialize with the synchronous link status updates, which all run
 	 * under the netdev instance lock.
 	 */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2)
 	netdev_lock(priv->dev);
-#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
+#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2) */
 	rtnl_lock();
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2) */
 	ops->report_link_status(priv);
 	gve_handle_link_status(priv);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2)
 	netdev_unlock(priv->dev);
-#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
+#else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2) */
 	rtnl_unlock();
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2) */
 }
 
 static void gve_set_netdev_xdp_features(struct gve_priv *priv)
@@ -3813,18 +3813,18 @@ static void gve_shutdown(struct pci_dev *pdev)
 #endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0)) */
 
 	rtnl_lock();
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2)
 	netdev_lock(netdev);
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2) */
 	if (was_up)
 		gve_close(priv->dev);
 
 	/* detach here because gve_close() might attach in recovery */
 	netif_device_detach(netdev);
 	gve_teardown_device(priv);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2)
 	netdev_unlock(netdev);
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2) */
 	rtnl_unlock();
 }
 
@@ -3847,16 +3847,16 @@ static int gve_suspend(struct device *dev)
 
 	priv->suspend_cnt++;
 	rtnl_lock();
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2)
 	netdev_lock(netdev);
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2) */
 	if (was_up)
 		gve_close(priv->dev);
 	gve_teardown_device(priv);
 	priv->up_before_suspend = was_up;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2)
 	netdev_unlock(netdev);
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2) */
 	rtnl_unlock();
 	return 0;
 }
@@ -3870,16 +3870,16 @@ static int gve_resume(struct device *dev)
 
 	priv->resume_cnt++;
 	rtnl_lock();
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2)
 	netdev_lock(netdev);
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2) */
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0))
 	enable_work(&priv->service_task);
 #endif/* (LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0)) */
 	err = gve_recover(priv, priv->up_before_suspend);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2)
 	netdev_unlock(netdev);
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,15,0) || RHEL_VERSION_GTE(10,2) */
 	rtnl_unlock();
 	return err;
 }
