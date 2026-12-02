@@ -1361,6 +1361,7 @@ static void gve_rx_get_curr_alloc_cfg(struct gve_priv *priv,
 	cfg->packet_buffer_size = priv->rx_cfg.packet_buffer_size;
 	cfg->rx = priv->rx;
 	cfg->xdp = !!cfg->qcfg_tx->num_xdp_queues;
+	cfg->xdp_prog = priv->xdp_prog;
 }
 
 void gve_get_curr_alloc_cfgs(struct gve_priv *priv,
@@ -1444,6 +1445,7 @@ static int gve_queues_start(struct gve_priv *priv,
 	/* Record new configs into priv */
 	priv->tx_cfg = *tx_alloc_cfg->qcfg;
 	priv->tx_cfg.num_xdp_queues = tx_alloc_cfg->num_xdp_rings;
+	WRITE_ONCE(priv->xdp_prog, rx_alloc_cfg->xdp_prog);
 	priv->rx_cfg = *rx_alloc_cfg->qcfg_rx;
 	priv->tx_desc_cnt = tx_alloc_cfg->ring_size;
 	priv->rx_desc_cnt = rx_alloc_cfg->ring_size;
@@ -1597,15 +1599,16 @@ reset:
 }
 
 static int gve_configure_rings_xdp(struct gve_priv *priv,
-				   u16 num_xdp_rings)
+				   struct bpf_prog *xdp_prog)
 {
 	struct gve_tx_alloc_rings_cfg tx_alloc_cfg = {0};
 	struct gve_rx_alloc_rings_cfg rx_alloc_cfg = {0};
 
 	gve_get_curr_alloc_cfgs(priv, &tx_alloc_cfg, &rx_alloc_cfg);
-	tx_alloc_cfg.num_xdp_rings = num_xdp_rings;
+	tx_alloc_cfg.num_xdp_rings = xdp_prog ? priv->rx_cfg.num_queues : 0;
 
-	rx_alloc_cfg.xdp = !!num_xdp_rings;
+	rx_alloc_cfg.xdp = !!xdp_prog;
+	rx_alloc_cfg.xdp_prog = xdp_prog;
 	return gve_adjust_config(priv, &tx_alloc_cfg, &rx_alloc_cfg);
 }
 
@@ -1613,6 +1616,7 @@ static int gve_set_xdp(struct gve_priv *priv, struct bpf_prog *prog,
 		       struct netlink_ext_ack *extack)
 {
 	struct bpf_prog *old_prog;
+	u16 old_num_xdp_queues;
 	int err = 0;
 
 	old_prog = READ_ONCE(priv->xdp_prog);
@@ -1627,15 +1631,22 @@ static int gve_set_xdp(struct gve_priv *priv, struct bpf_prog *prog,
 		return 0;
 	}
 
+	old_num_xdp_queues = priv->tx_cfg.num_xdp_queues;
 	if (!old_prog && prog)
-		err = gve_configure_rings_xdp(priv, priv->rx_cfg.num_queues);
+		err = gve_configure_rings_xdp(priv, prog);
 	else if (old_prog && !prog)
-		err = gve_configure_rings_xdp(priv, 0);
+		err = gve_configure_rings_xdp(priv, NULL);
+	else
+		WRITE_ONCE(priv->xdp_prog, prog);
 
-	if (err)
+	if (err) {
+		if (priv->xdp_prog != old_prog) {
+			WRITE_ONCE(priv->xdp_prog, old_prog);
+			priv->tx_cfg.num_xdp_queues = old_num_xdp_queues;
+		}
 		goto out;
+	}
 
-	WRITE_ONCE(priv->xdp_prog, prog);
 	if (old_prog)
 		bpf_prog_put(old_prog);
 
@@ -1693,7 +1704,7 @@ static int gve_xsk_pool_enable(struct net_device *dev,
 			goto err_xsk_pool_dma_mapped;
 	} else {
 		/* Stop and start RDA queues to repost buffers. */
-		err = gve_configure_rings_xdp(priv, priv->rx_cfg.num_queues);
+		err = gve_configure_rings_xdp(priv, priv->xdp_prog);
 		if (err)
 			goto err_xsk_pool_dma_mapped;
 	}
@@ -1729,7 +1740,7 @@ static int gve_xsk_pool_disable(struct net_device *dev,
 
 	/* Stop and start RDA queues to repost buffers. */
 	if (!gve_is_qpl(priv) && priv->xdp_prog) {
-		err = gve_configure_rings_xdp(priv, priv->rx_cfg.num_queues);
+		err = gve_configure_rings_xdp(priv, priv->xdp_prog);
 		if (err)
 			goto unmap_and_return;
 	}
@@ -2535,6 +2546,9 @@ static void gve_set_default_buf_sizes(struct gve_priv *priv)
 static int gve_setup_device(struct gve_priv *priv)
 {
 	int err;
+
+	if (priv->adapter && priv->adapter->device_info)
+		priv->tx_padto_len = priv->adapter->device_info->tx_padto_len;
 
 	gve_set_xdp_features(priv);
 	err = gve_alloc_control_plane_resources(priv);

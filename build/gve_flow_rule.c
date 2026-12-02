@@ -228,6 +228,7 @@ int gve_get_flow_rule_entry(struct gve_priv *priv, struct ethtool_rxnfc *cmd)
 		return -EOPNOTSUPP;
 
 	if (!priv->flow_rules_cache.rules_cache_synced ||
+	    !*cache_num ||
 	    fsp->location < rules_cache[0].location ||
 	    fsp->location > rules_cache[*cache_num - 1].location) {
 		err = ops->query_flow_rules(priv->adapter,

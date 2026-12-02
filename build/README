@@ -46,7 +46,7 @@ Device Class  | `0x200`  | Ethernet
 This driver has formally been tested in the following distros:
 * RHEL 9.6
 * RHEL 10.2
-* AlmaLinux 10
+* AlmaLinux 10 (10.2, 10.3)
 * Ubuntu 26.04
 
 Reach out to support to request verification for more distros/kernels.

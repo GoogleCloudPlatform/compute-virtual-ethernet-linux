@@ -80,8 +80,8 @@ expression gve_get_rx_ring_count;
 @@
 
 const struct ethtool_ops gve_ethtool_ops = {
-+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,19,0)
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,18,0) || (RHEL_VERSION_GTE(9,8) && RHEL_VERSION_LT(10,0)) || RHEL_VERSION_GTE(10,2)
 	.get_rx_ring_count = gve_get_rx_ring_count,
-+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,19,0) */
++#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,18,0) || (RHEL_VERSION_GTE(9,8) && RHEL_VERSION_LT(10,0)) || RHEL_VERSION_GTE(10,2) */
 };
 

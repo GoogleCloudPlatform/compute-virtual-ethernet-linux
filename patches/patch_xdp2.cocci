@@ -149,3 +149,48 @@ identifier assign3.xdp_act, assign3.rx, assign3.XDP_ACT;
 	if (xdp_act != rx->xdp_actions[XDP_ACT]) { ... }
 +#endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(5,14,0)) || defined(KUNIT_KERNEL) */
 
+
+@xdp_build_skb@
+expression xdp;
+expression skb_head, skb_tail;
+@@
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0)) || defined(KUNIT_KERNEL)
+skb_head = xdp_build_skb_from_buff(xdp);
++#else /* (LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0)) || defined(KUNIT_KERNEL) */
++skb_head = napi_build_skb(xdp->data_hard_start, xdp->frame_sz);
++#endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0)) || defined(KUNIT_KERNEL) */
+...
+skb_tail = skb_head;
++#if (LINUX_VERSION_CODE < KERNEL_VERSION(6,14,0)) || defined(KUNIT_KERNEL)
++skb_reserve(skb_head, xdp->data - xdp->data_hard_start);
++__skb_put(skb_head, xdp->data_end - xdp->data);
++if (xdp->data > xdp->data_meta)
++	skb_metadata_set(skb_head, xdp->data - xdp->data_meta);
++if (rx->dqo.page_pool)
++	skb_mark_for_recycle(skb_head);
++skb_head->protocol = eth_type_trans(skb_head, gve_xdp.gve->dev);
++#endif /* (LINUX_VERSION_CODE < KERNEL_VERSION(6,14,0)) || defined(KUNIT_KERNEL) */
+
+@xdp_build_skb_zc@
+expression skb_head;
+@@
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0)) || defined(KUNIT_KERNEL)
+skb_head = xdp_build_skb_from_zc(...);
++#else /* (LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0)) || defined(KUNIT_KERNEL) */
++if (xdp->data > xdp->data_meta) {
++	int xdp_metasize = xdp->data - xdp->data_meta;
++	skb_head = napi_alloc_skb(napi, buf_len + xdp_metasize);
++	if (skb_head) {
++		__skb_put(skb_head, buf_len + xdp_metasize);
++		memcpy(skb_head->data, xdp->data_meta, buf_len + xdp_metasize);
++		skb_metadata_set(skb_head, xdp_metasize);
++		__skb_pull(skb_head, xdp_metasize);
++		skb_head->protocol = eth_type_trans(skb_head, priv->dev);
++	}
++} else {
++	skb_head = gve_rx_copy_data(priv->dev, napi, xdp->data, buf_len);
++}
++if (skb_head)
++	xsk_buff_free(xdp);
++#endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0)) || defined(KUNIT_KERNEL) */
+

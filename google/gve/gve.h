@@ -48,6 +48,8 @@
 
 /* Interval to schedule a stats report update, 20000ms. */
 #define GVE_STATS_REPORT_TIMER_PERIOD	20000
+
+#define GVE_MAX_TX_PAD_LEN	256
 #define GVE_RX_NAPI_RESCHED_MS 20 /* msecs */
 
 /* Numbers of NIC tx/rx stats in stats report. */
@@ -641,6 +643,9 @@ struct gve_tx_ring {
 
 			u16 *xsk_reorder_queue;
 
+			/* DMA address of pad_buf, see below */
+			dma_addr_t pad_bus;
+
 			u32 complq_mask; /* complq size is complq_mask + 1 */
 
 			/* QPL fields */
@@ -680,6 +685,11 @@ struct gve_tx_ring {
 	u64 xdp_xsk_sent;
 	u64 xdp_xmit;
 	u64 xdp_xmit_errors;
+	/* DQO XDP queues: zero-filled buffer that a second descriptor points
+	 * at to pad short frames up to priv->tx_padto_len. NULL if padding is
+	 * not required.
+	 */
+	void *pad_buf;
 } ____cacheline_aligned;
 
 /* Wraps the info for one irq including the napi struct and the queues
@@ -751,6 +761,7 @@ struct gve_rx_alloc_rings_cfg {
 	/* tx config is also needed to determine QPL ids */
 	struct gve_rx_queue_config *qcfg_rx;
 	struct gve_tx_queue_config *qcfg_tx;
+	struct bpf_prog *xdp_prog;
 	u16 pages_per_qpl;
 
 	u16 ring_size;
@@ -855,6 +866,7 @@ struct gve_device_info {
 	u64 max_registered_pages;
 	u16 tx_pages_per_qpl;
 	u16 num_event_counters;
+	u16 tx_padto_len;
 	bool default_min_ring_size;
 	bool nic_timestamp_supported;
 	bool modify_ring_size_enabled;
@@ -1070,6 +1082,7 @@ struct gve_priv {
 
 	u16 header_buf_size; /* device configured, header-split supported if non-zero */
 	bool header_split_enabled; /* True if the header split is enabled by the user */
+	u16 tx_padto_len; /* Minimum TX L2 frame size excluding FCS, or 0 */
 
 	u32 max_flow_rules;
 	u32 num_flow_rules;
