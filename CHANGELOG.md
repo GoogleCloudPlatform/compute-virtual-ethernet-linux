@@ -1,6 +1,14 @@
 # Feature Changelog
 Below is a changelog of features and major fixes which have been introduced to GVE. Note that it is recommended to always use the latest version of GVE, regardless of the features being used, as there might be smaller stability and compatibility patches introduced in more minor releases.
 
+#### [v1.4.13](https://github.com/GoogleCloudPlatform/compute-virtual-ethernet-linux/releases/tag/v1.4.13)
+* Add rx_critical_low_bufs ethtool statistic for DQO Rx starvation recovery.
+* Simplify device reset and control plane logic to prevent recursive resets and teardown races.
+* Fix HW-GRO TCP checksum state and gso_segs calculation for forwarded traffic.
+* Fix RX page refcount overflow and refuse XDP on unsupported queue formats (DQO-QPL, GQI-RDA).
+* Fix flow-rule cache handling (empty-cache out-of-bounds read and stale cache after failed updates).
+* Fix ethtool and reconfiguration issues: stats query races, backward stats counters, and 0 minimum ring size NULL dereference.
+* Improve compatibility with Linux 6.14, pre-6.14 XDP metadata, SLES 15 (SP5-SP7), Ubuntu 20.04 Pro (5.15), and RHEL 9.8+/10.2+.
 #### [v1.4.12](https://github.com/GoogleCloudPlatform/compute-virtual-ethernet-linux/releases/tag/v1.4.12)
 * Enable full XDP metadata support (bpf_xdp_adjust_meta) for DQO RDA.
 * Fix TX timeout caused by zero-length fragments with header-split.
