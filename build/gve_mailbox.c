@@ -36,6 +36,7 @@ static const char *gve_mbx_opcode_to_string(enum gve_mbx_opcode opcode)
 	case GVE_MBX_DEL_FLOW_RULE: return "GVE_MBX_DEL_FLOW_RULE";
 	case GVE_MBX_RESET_FLOW_RULES: return "GVE_MBX_RESET_FLOW_RULES";
 	case GVE_MBX_GET_LINK_STATS: return "GVE_MBX_GET_LINK_STATS";
+	case GVE_MBX_GET_INFO_TX_L2_PAD_LEN: return "GVE_MBX_GET_INFO_TX_L2_PAD_LEN";
 	default: return "[invalid opcode]";
 	}
 }
@@ -67,6 +68,7 @@ static bool gve_mbx_should_log(enum gve_mbx_opcode opcode)
 	case GVE_MBX_QUERY_RSS:
 	case GVE_MBX_CONFIGURE_RSS:
 	case GVE_MBX_RESET_FLOW_RULES:
+	case GVE_MBX_GET_INFO_TX_L2_PAD_LEN:
 		return true;
 	default:
 		return false;
@@ -397,10 +399,22 @@ static void gve_mbx_get_info_flow_steering(struct gve_adapter *adapter)
 			"Failed get flow steering info.");
 }
 
+static void gve_mbx_get_info_tx_l2_pad_len(struct gve_adapter *adapter)
+{
+	int err = gve_send_mbx_msg_wait(adapter,
+					GVE_MBX_GET_INFO_TX_L2_PAD_LEN, 0,
+					NULL);
+	if (err)
+		dev_err(&adapter->pdev->dev,
+			"Failed get tx l2 pad len info: %d\n", err);
+}
+
 int gve_mbx_negotiate_caps(struct gve_adapter *adapter)
 {
 	struct gve_mbx_caps_req *gve_caps_msg;
 	int err;
+
+	adapter->device_info->tx_padto_len = 0;
 
 	gve_caps_msg = kzalloc(sizeof(*gve_caps_msg), GFP_KERNEL);
 	if (!gve_caps_msg)
@@ -411,7 +425,8 @@ int gve_mbx_negotiate_caps(struct gve_adapter *adapter)
 		cpu_to_le64(GVE_MBX_CAP_DQO_RDA) |
 		cpu_to_le64(GVE_MBX_CAP_FLOW_STEERING) |
 		cpu_to_le64(GVE_MBX_CAP_NIC_TSTAMP_REG) |
-		cpu_to_le64(GVE_MBX_CAP_NIC_TSTAMP_CMD);
+		cpu_to_le64(GVE_MBX_CAP_NIC_TSTAMP_CMD) |
+		cpu_to_le64(GVE_MBX_CAP_TX_L2_PAD);
 
 	gve_fill_version_info(gve_caps_msg);
 	gve_caps_msg->msg_size = cpu_to_le32(sizeof(*gve_caps_msg));
@@ -444,6 +459,9 @@ int gve_mbx_negotiate_caps(struct gve_adapter *adapter)
 
 	if (adapter->caps->negotiated_caps & GVE_MBX_CAP_NIC_TSTAMP_REG)
 		gve_mbx_get_info_nic_tstamp_reg(adapter);
+
+	if (adapter->caps->negotiated_caps & GVE_MBX_CAP_TX_L2_PAD)
+		gve_mbx_get_info_tx_l2_pad_len(adapter);
 
 	if (adapter->caps->negotiated_caps & GVE_MBX_CAP_HW_GRO) {
 		adapter->device_info->gro_hw_supported = true;
@@ -1233,6 +1251,31 @@ static void gve_mbx_process_flow_steering_info(struct gve_adapter *adapter,
 	adapter->device_info->max_flow_rules = resp->max_flow_rules;
 }
 
+static void gve_mbx_process_tx_l2_pad_len_info(struct gve_adapter *adapter,
+					       struct gve_dma_mem *recv_msg)
+{
+	struct gve_mbx_get_info_tx_l2_pad_resp *resp = recv_msg->va;
+	u16 pad_len = le16_to_cpu(resp->tx_l2_pad_len);
+
+	if (pad_len > ETH_FCS_LEN) {
+		u16 padto = pad_len - ETH_FCS_LEN;
+
+		if (padto > GVE_MAX_TX_PAD_LEN) {
+			dev_warn(&adapter->pdev->dev,
+				 "Clamping tx_padto_len %u to %u\n",
+				 padto, GVE_MAX_TX_PAD_LEN);
+			padto = GVE_MAX_TX_PAD_LEN;
+		}
+		adapter->device_info->tx_padto_len = padto;
+	} else {
+		adapter->device_info->tx_padto_len = 0;
+	}
+
+	dev_info(&adapter->pdev->dev,
+		 "Negotiated TX L2 pad len: %u (padto: %u)\n",
+		 pad_len, adapter->device_info->tx_padto_len);
+}
+
 static void gve_print_caps(struct gve_adapter *adapter)
 {
 	struct device *dev = &adapter->pdev->dev;
@@ -1253,6 +1296,8 @@ static void gve_print_caps(struct gve_adapter *adapter)
 		dev_info(dev, "GVE_MBX_CAP_NIC_TSTAMP_REG supported\n");
 	if (caps & GVE_MBX_CAP_NIC_TSTAMP_CMD)
 		dev_info(dev, "GVE_MBX_CAP_NIC_TSTAMP_CMD supported\n");
+	if (caps & GVE_MBX_CAP_TX_L2_PAD)
+		dev_info(dev, "GVE_MBX_CAP_TX_L2_PAD supported\n");
 }
 
 static void gve_mbx_print_caps(struct gve_adapter *adapter, struct gve_mbx_caps_resp *caps)
@@ -1339,6 +1384,7 @@ static void gve_mbx_fill_device_properties(struct gve_adapter *adapter,
 	dev_info(&adapter->pdev->dev,  "%s: device_info->header_buf_size = %u\n", __func__, device_info->header_buf_size);
 	dev_info(&adapter->pdev->dev,  "%s: device_info->rss_key_size = %u\n", __func__, device_info->rss_key_size);
 	dev_info(&adapter->pdev->dev,  "%s: device_info->rss_lut_size = %u\n", __func__, device_info->rss_lut_size);
+	dev_info(&adapter->pdev->dev,  "%s: device_info->tx_padto_len = %u\n", __func__, device_info->tx_padto_len);
 }
 
 static int gve_mbx_process_capabilities(struct gve_adapter *adapter,
@@ -1631,6 +1677,9 @@ static int gve_process_mbx_msg(struct gve_adapter *adapter, u32 opcode,
 		break;
 	case GVE_MBX_GET_INFO_FLOW_STEERING:
 		gve_mbx_process_flow_steering_info(adapter, recv_msg);
+		break;
+	case GVE_MBX_GET_INFO_TX_L2_PAD_LEN:
+		gve_mbx_process_tx_l2_pad_len_info(adapter, recv_msg);
 		break;
 	case GVE_MBX_GET_INTERRUPT_DBS:
 		gve_mbx_process_interrupt_dbs(adapter, recv_msg);

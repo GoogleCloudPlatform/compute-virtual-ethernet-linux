@@ -154,6 +154,7 @@ enum gve_mbx_opcode {
 	GVE_MBX_DEL_FLOW_RULE		= 0x6016,
 	GVE_MBX_RESET_FLOW_RULES	= 0x6017,
 	GVE_MBX_GET_LINK_STATS		= 0x6018,
+	GVE_MBX_GET_INFO_TX_L2_PAD_LEN	= 0x6027,
 };
 
 enum gve_mbx_caps {
@@ -164,6 +165,7 @@ enum gve_mbx_caps {
 	GVE_MBX_CAP_NIC_TSTAMP_REG	= BIT(4),
 	GVE_MBX_CAP_NIC_TSTAMP_CMD	= BIT(5),
 	GVE_MBX_CAP_HW_GRO		= BIT(6),
+	GVE_MBX_CAP_TX_L2_PAD		= BIT(11),
 };
 
 enum gve_mbx_negotiate_caps_msg_version {
@@ -226,6 +228,19 @@ struct gve_mbx_caps_resp {
 struct gve_mbx_get_info_flow_steering_resp {
    __le32 max_flow_rules;
 };
+
+/**
+ * struct gve_mbx_get_info_tx_l2_pad_resp - get TX L2 pad length info
+ *
+ * @tx_l2_pad_len: Minimum Ethernet L2 frame size in bytes, including the
+ *	4-byte Ethernet FCS (e.g., 64).
+ * @reserved: Reserved for alignment, must be 0.
+ */
+struct gve_mbx_get_info_tx_l2_pad_resp {
+	__le16 tx_l2_pad_len;
+	__le16 reserved;
+};
+static_assert(sizeof(struct gve_mbx_get_info_tx_l2_pad_resp) == 4);
 
 /**
  * enum gve_mbx_event_id - identifiers for GVE mailbox events

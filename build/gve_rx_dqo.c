@@ -952,8 +952,32 @@ static int gve_rx_xsk_dqo(struct napi_struct *napi, struct gve_rx_ring *rx,
 	}
 
 	/* Copy the data to skb */
-	rx->ctx.skb_head = gve_rx_copy_data(priv->dev, napi,
-					    xdp->data, buf_len);
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0)) || defined(KUNIT_KERNEL)
+	rx->ctx.skb_head = xdp_build_skb_from_zc(xdp);
+#else /* (LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0)) || defined(KUNIT_KERNEL) */
+	if (xdp->data > xdp->data_meta) {
+		int xdp_metasize = xdp->data - xdp->data_meta;
+		rx->ctx.skb_head = napi_alloc_skb(napi,
+						  buf_len + xdp_metasize);
+		if (rx->ctx.skb_head) {
+			__skb_put(rx->ctx.skb_head, buf_len + xdp_metasize);
+			memcpy(rx->ctx.skb_head->data, xdp->data_meta,
+			       buf_len + xdp_metasize);
+			skb_metadata_set(rx->ctx.skb_head, xdp_metasize);
+			__skb_pull(rx->ctx.skb_head, xdp_metasize);
+			rx->ctx.skb_head->protocol = eth_type_trans(rx->ctx.skb_head,
+								    priv->dev);
+		}
+	}
+	else
+	{
+		rx->ctx.skb_head = gve_rx_copy_data(priv->dev, napi,
+						    xdp->data, buf_len);
+	}
+	if (rx->ctx.skb_head)
+		xsk_buff_free(xdp);
+#endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0)) || defined(KUNIT_KERNEL) */
+	
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5,14,0)) || defined(KUNIT_KERNEL)
 	if (unlikely(!rx->ctx.skb_head)) {
 		xsk_buff_free(xdp);
@@ -963,8 +987,6 @@ static int gve_rx_xsk_dqo(struct napi_struct *napi, struct gve_rx_ring *rx,
 #endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(5,14,0)) || defined(KUNIT_KERNEL) */
 	rx->ctx.skb_tail = rx->ctx.skb_head;
 
-	/* Free XSK buffer and Buffer state */
-	xsk_buff_free(xdp);
 	gve_free_buf_state(rx, buf_state);
 
 	/* Update Stats */
@@ -1168,9 +1190,40 @@ static int gve_rx_dqo(struct napi_struct *napi, struct gve_rx_ring *rx,
 			return 0;
 		}
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0)) || defined(KUNIT_KERNEL)
+		rx->ctx.skb_head = xdp_build_skb_from_buff(&gve_xdp.xdp);
+#else /* (LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0)) || defined(KUNIT_KERNEL) */
+		rx->ctx.skb_head = napi_build_skb((&gve_xdp.xdp)->data_hard_start,
+						  (&gve_xdp.xdp)->frame_sz);
+#endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0)) || defined(KUNIT_KERNEL) */
+		if (unlikely(!rx->ctx.skb_head))
+			goto error;
+		rx->ctx.skb_tail = rx->ctx.skb_head;
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(6,14,0)) || defined(KUNIT_KERNEL)
+		skb_reserve(rx->ctx.skb_head,
+			    (&gve_xdp.xdp)->data - (&gve_xdp.xdp)->data_hard_start);
+		__skb_put(rx->ctx.skb_head,
+			  (&gve_xdp.xdp)->data_end - (&gve_xdp.xdp)->data);
+		if ((&gve_xdp.xdp)->data > (&gve_xdp.xdp)->data_meta)
+			skb_metadata_set(rx->ctx.skb_head,
+					 (&gve_xdp.xdp)->data - (&gve_xdp.xdp)->data_meta);
+		if (rx->dqo.page_pool)
+			skb_mark_for_recycle(rx->ctx.skb_head);
+		rx->ctx.skb_head->protocol = eth_type_trans(rx->ctx.skb_head,
+							    gve_xdp.gve->dev);
+#endif /* (LINUX_VERSION_CODE < KERNEL_VERSION(6,14,0)) || defined(KUNIT_KERNEL) */
+
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(6,7,0))
+		gve_dec_pagecnt_bias(&buf_state->page_info);
+		gve_try_recycle_buf(priv, rx, buf_state);
+#else
+		gve_reuse_buffer(rx, buf_state);
+#endif /* (LINUX_VERSION_CODE < KERNEL_VERSION(6,7,0)) */
+
 		u64_stats_update_begin(&rx->statss);
 		rx->xdp_actions[XDP_PASS]++;
 		u64_stats_update_end(&rx->statss);
+		return 0;
 	}
 #endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(5,14,0)) */
 

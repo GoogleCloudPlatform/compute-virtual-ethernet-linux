@@ -252,6 +252,12 @@ static void gve_tx_free_ring_dqo(struct gve_priv *priv, struct gve_tx_ring *tx,
 		tx->dqo.tx_ring = NULL;
 	}
 
+	if (tx->pad_buf) {
+		dma_free_coherent(hdev, GVE_MAX_TX_PAD_LEN, tx->pad_buf,
+				  tx->dqo.pad_bus);
+		tx->pad_buf = NULL;
+	}
+
 	kvfree(tx->dqo.xsk_reorder_queue);
 	tx->dqo.xsk_reorder_queue = NULL;
 
@@ -365,6 +371,18 @@ static int gve_tx_alloc_ring_dqo(struct gve_priv *priv,
 				 GFP_KERNEL);
 		if (!tx->dqo.xsk_reorder_queue)
 			goto err;
+
+		/* Give each XDP queue its own zero buffer for padding short
+		 * frames. Sharing one buffer across queues limits multi-queue
+		 * throughput.
+		 */
+		if (priv->tx_padto_len) {
+			tx->pad_buf = dma_alloc_coherent(hdev, GVE_MAX_TX_PAD_LEN,
+							 &tx->dqo.pad_bus,
+							 GFP_KERNEL);
+			if (!tx->pad_buf)
+				goto err;
+		}
 	}
 
 	tx->dqo_compl.miss_completions.head = -1;
@@ -577,40 +595,43 @@ static int gve_prep_tso(struct sk_buff *skb)
 	int header_len;
 	int err;
 
-	/* Note: HW requires MSS (gso_size) to be <= 9728 and the total length
-	 * of the TSO to be <= 262143.
+	/* Note: HW requires the total length of the TSO to be <= 262143,
+	 * this is enforced by netif_set_tso_max_size().
 	 *
-	 * However, we don't validate these because:
-	 * - Hypervisor enforces a limit of 9K MTU
-	 * - Kernel will not produce a TSO larger than 64k
+	 * MSS (gso_size) can not be trusted: packets forwarded from a tap or
+	 * injected by a packet socket can carry an arbitrary value, while the
+	 * mss field of the TSO context descriptor is only 14 bits wide.
+	 *
+	 * A too big MSS is dropped here instead of being rejected from
+	 * gve_features_check_dqo(), because software segmentation would
+	 * produce packets larger than the device can send.
 	 */
-
-	if (unlikely(shinfo->gso_size < GVE_TX_MIN_TSO_MSS_DQO))
+	if (unlikely(shinfo->gso_size > GVE_TX_MAX_TSO_MSS_DQO))
 		return -1;
 
 	/* Needed because we will modify header. */
 	err = skb_cow_head(skb, 0);
 	if (err < 0)
 		return err;
+	shinfo = skb_shinfo(skb);
 
 	l4_start = skb_transport_offset(skb);
 	paylen = skb->len - l4_start;
 
-	switch (shinfo->gso_type) {
-	case SKB_GSO_TCPV4:
-	case SKB_GSO_TCPV6:
+	/* gso_type is a bitmask: SKB_GSO_DODGY, SKB_GSO_TCP_ECN and
+	 * SKB_GSO_TCP_FIXEDID may be set alongside the protocol bit.
+	 */
+	if (shinfo->gso_type & (SKB_GSO_TCPV4 | SKB_GSO_TCPV6)) {
 		tcp = tcp_hdr(skb);
 		csum_replace_by_diff(&tcp->check,
 				     (__force __wsum)htonl(paylen));
 		header_len = skb_tcp_all_headers(skb);
-		break;
-	case SKB_GSO_UDP_L4:
+	} else if (shinfo->gso_type & SKB_GSO_UDP_L4) {
 		udp = udp_hdr(skb);
 		csum_replace_by_diff(&udp->check,
 				     (__force __wsum)htonl(paylen));
 		header_len = sizeof(struct udphdr) + l4_start;
-		break;
-	default:
+	} else {
 		return -EINVAL;
 	}
 
@@ -914,16 +935,26 @@ static int gve_num_buffer_descs_needed(const struct sk_buff *skb)
  * - A buffer which is split between two segments is counted for both.
  * - If a buffer contains both header and payload, it is counted as two buffers.
  */
-static bool gve_can_send_tso(const struct sk_buff *skb)
+static bool gve_can_send_tso(const struct gve_priv *priv,
+			     const struct sk_buff *skb)
 {
 	const int max_bufs_per_seg = GVE_TX_MAX_DATA_DESCS - 1;
 	const struct skb_shared_info *shinfo = skb_shinfo(skb);
-	const int header_len = skb_tcp_all_headers(skb);
 	const int gso_size = shinfo->gso_size;
 	int cur_seg_num_bufs;
 	int prev_frag_size;
 	int cur_seg_size;
+	int header_len;
 	int i;
+
+	if (unlikely(gso_size < GVE_TX_MIN_TSO_MSS_DQO))
+		return false;
+
+	/* Must match the header length programmed by gve_prep_tso(). */
+	if (skb_is_gso_tcp(skb))
+		header_len = skb_tcp_all_headers(skb);
+	else
+		header_len = skb_transport_offset(skb) + sizeof(struct udphdr);
 
 	cur_seg_size = skb_headlen(skb) - header_len;
 	prev_frag_size = skb_headlen(skb);
@@ -959,6 +990,16 @@ static bool gve_can_send_tso(const struct sk_buff *skb)
 		cur_seg_size += prev_frag_size;
 	}
 
+	if (priv->tx_padto_len > header_len) {
+		if (cur_seg_size > gso_size) {
+			cur_seg_size %= gso_size;
+			if (!cur_seg_size)
+				cur_seg_size = gso_size;
+		}
+		if (header_len + cur_seg_size < priv->tx_padto_len)
+			return false;
+	}
+
 	return true;
 }
 
@@ -966,7 +1007,19 @@ netdev_features_t gve_features_check_dqo(struct sk_buff *skb,
 					 struct net_device *dev,
 					 netdev_features_t features)
 {
-	if (skb_is_gso(skb) && !gve_can_send_tso(skb))
+	struct gve_priv *priv = netdev_priv(dev);
+
+	if (!skb_is_gso(skb))
+		return features;
+
+	/* Keep the GSO bits for a too big MSS, so that gve_prep_tso() drops
+	 * the packet: software segmentation would give packets larger than
+	 * the device can send.
+	 */
+	if (skb_shinfo(skb)->gso_size > GVE_TX_MAX_TSO_MSS_DQO)
+		return features;
+
+	if (!gve_can_send_tso(priv, skb))
 		return features & ~NETIF_F_GSO_MASK;
 
 	return features;
@@ -982,6 +1035,10 @@ static int gve_try_tx_skb(struct gve_priv *priv, struct gve_tx_ring *tx,
 {
 	int num_buffer_descs;
 	int total_num_descs;
+
+	if (!skb_is_gso(skb) &&
+	    unlikely(__skb_put_padto(skb, priv->tx_padto_len, false)))
+		goto drop;
 
 	if (tx->dqo.qpl) {
 		/* We do not need to verify the number of buffers used per
@@ -1084,6 +1141,8 @@ netdev_tx_t gve_tx_dqo(struct sk_buff *skb, struct net_device *dev)
 static bool gve_xsk_tx_dqo(struct gve_priv *priv, struct gve_tx_ring *tx,
 			   int budget)
 {
+	/* Reserve room for a pad descriptor if padding is enabled. */
+	const int max_descs = priv->tx_padto_len ? 2 : 1;
 	struct xsk_buff_pool *pool = tx->xsk_pool;
 	struct xdp_desc desc;
 	bool repoll = false;
@@ -1092,11 +1151,13 @@ static bool gve_xsk_tx_dqo(struct gve_priv *priv, struct gve_tx_ring *tx,
 	spin_lock(&tx->dqo_tx.xdp_lock);
 	for (; sent < budget; sent++) {
 		struct gve_tx_pending_packet_dqo *pkt;
+		u32 pad_len = 0;
+		bool append_pad_desc = false;
 		s16 completion_tag;
 		dma_addr_t addr;
 		u32 desc_idx;
 
-		if (unlikely(!gve_has_avail_slots_tx_dqo(tx, 1, 1))) {
+		if (unlikely(!gve_has_avail_slots_tx_dqo(tx, max_descs, 1))) {
 			repoll = true;
 			break;
 		}
@@ -1111,13 +1172,25 @@ static bool gve_xsk_tx_dqo(struct gve_priv *priv, struct gve_tx_ring *tx,
 
 		addr = xsk_buff_raw_get_dma(pool, desc.addr);
 		xsk_buff_raw_dma_sync_for_device(pool, addr, desc.len);
+		if (desc.len < priv->tx_padto_len) {
+			pad_len = priv->tx_padto_len - desc.len;
+			append_pad_desc = true;
+		}
 
 		desc_idx = tx->dqo_tx.tail;
 		gve_tx_fill_pkt_desc_dqo(tx, &desc_idx,
 					 true, desc.len,
-					 addr, completion_tag, true,
-					 false);
+					 addr, completion_tag,
+					 !append_pad_desc, false);
 		++pkt->num_bufs;
+		if (append_pad_desc) {
+			gve_tx_fill_pkt_desc_dqo(tx, &desc_idx,
+						 true, pad_len,
+						 tx->dqo.pad_bus,
+						 completion_tag,
+						 true, false);
+			++pkt->num_bufs;
+		}
 		gve_tx_update_tail(tx, desc_idx);
 		tx->dqo_tx.posted_packet_desc_cnt += pkt->num_bufs;
 		gve_xsk_reorder_queue_push_dqo(tx, completion_tag);
@@ -1538,10 +1611,18 @@ int gve_xdp_xmit_one_dqo(struct gve_priv *priv, struct gve_tx_ring *tx,
 {
 	struct gve_tx_pending_packet_dqo *pkt;
 	u32 desc_idx = tx->dqo_tx.tail;
+	bool append_pad_desc = false;
+	u32 pad_len = 0;
 	s16 completion_tag;
 	int num_descs = 1;
 	dma_addr_t addr;
 	int err;
+
+	if (xdpf->len < priv->tx_padto_len) {
+		pad_len = priv->tx_padto_len - xdpf->len;
+		append_pad_desc = true;
+		num_descs = 2;
+	}
 
 	if (unlikely(!gve_has_tx_slots_available(tx, num_descs)))
 		return -EBUSY;
@@ -1567,8 +1648,14 @@ int gve_xdp_xmit_one_dqo(struct gve_priv *priv, struct gve_tx_ring *tx,
 
 	gve_tx_fill_pkt_desc_dqo(tx, &desc_idx,
 				 false, xdpf->len,
-				 addr, completion_tag, true,
+				 addr, completion_tag, !append_pad_desc,
 				 false);
+	if (append_pad_desc) {
+		gve_tx_fill_pkt_desc_dqo(tx, &desc_idx,
+					 false, pad_len,
+					 tx->dqo.pad_bus, completion_tag,
+					 true, false);
+	}
 
 	gve_tx_update_tail(tx, desc_idx);
 	return 0;
