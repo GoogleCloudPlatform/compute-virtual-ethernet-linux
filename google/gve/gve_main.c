@@ -11,11 +11,13 @@
 #include <linux/filter.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/sched.h>
 #include <linux/timer.h>
 #include <linux/workqueue.h>
+#include <net/netdev_lock.h>
 #include <net/netdev_queues.h>
 #include <net/sch_generic.h>
 #include <net/xdp_sock_drv.h>
@@ -24,7 +26,6 @@
 #include "gve_adminq.h"
 #include "gve_register.h"
 #include "gve_utils.h"
-#include "gve_mailbox.h"
 
 #define GVE_DEFAULT_RX_COPYBREAK	(256)
 
@@ -61,16 +62,44 @@ static netdev_tx_t gve_start_xmit(struct sk_buff *skb, struct net_device *dev)
 		return gve_tx_dqo(skb, dev);
 }
 
-static void gve_get_stats(struct net_device *dev, struct rtnl_link_stats64 *s)
+static void gve_add_base_stats(struct gve_priv *priv,
+			       struct rtnl_link_stats64 *s)
 {
-	struct gve_priv *priv = netdev_priv(dev);
-	u64 rx_dropped, tx_dropped;
-	unsigned int start;
-	u64 packets, bytes;
-	int num_tx_queues;
+	struct rtnl_link_stats64 *base_stats = &priv->base_net_stats;
+
+	s->rx_packets += base_stats->rx_packets;
+	s->rx_bytes += base_stats->rx_bytes;
+	s->tx_packets += base_stats->tx_packets;
+	s->tx_bytes += base_stats->tx_bytes;
+}
+
+static void gve_add_tx_ring_range_stats(struct gve_priv *priv, int start_ring,
+					int end_ring, u64 *packets, u64 *bytes)
+{
 	int ring;
 
-	num_tx_queues = gve_num_tx_queues(priv);
+	for (ring = start_ring; ring < end_ring; ring++) {
+		struct gve_tx_ring *tx = &priv->tx[ring];
+		unsigned int start;
+		u64 pkts, byts;
+
+		do {
+			start = u64_stats_fetch_begin(&tx->statss);
+			pkts = tx->pkt_done;
+			byts = tx->bytes_done;
+		} while (u64_stats_fetch_retry(&tx->statss, start));
+		*packets += pkts;
+		*bytes += byts;
+	}
+}
+
+static void gve_get_ring_stats(struct gve_priv *priv,
+			       struct rtnl_link_stats64 *s)
+{
+	unsigned int start;
+	u64 packets, bytes;
+	int ring;
+
 	if (priv->rx) {
 		for (ring = 0; ring < priv->rx_cfg.num_queues; ring++) {
 			do {
@@ -78,51 +107,48 @@ static void gve_get_stats(struct net_device *dev, struct rtnl_link_stats64 *s)
 				  u64_stats_fetch_begin(&priv->rx[ring].statss);
 				packets = priv->rx[ring].rpackets;
 				bytes = priv->rx[ring].rbytes;
-				rx_dropped = priv->rx[ring].rx_skb_alloc_fail +
-					     priv->rx[ring].rx_buf_alloc_fail +
-					     priv->rx[ring].rx_desc_err_dropped_pkt +
-					     priv->rx[ring].xdp_tx_errors +
-					     priv->rx[ring].xdp_redirect_errors;
 			} while (u64_stats_fetch_retry(&priv->rx[ring].statss,
 						       start));
 			s->rx_packets += packets;
 			s->rx_bytes += bytes;
-			s->rx_dropped += rx_dropped;
 		}
 	}
-	if (priv->tx) {
-		for (ring = 0; ring < num_tx_queues; ring++) {
-			do {
-				start =
-				  u64_stats_fetch_begin(&priv->tx[ring].statss);
-				packets = priv->tx[ring].pkt_done;
-				bytes = priv->tx[ring].bytes_done;
-				tx_dropped = priv->tx[ring].dropped_pkt +
-					     priv->tx[ring].xdp_xmit_errors;
-			} while (u64_stats_fetch_retry(&priv->tx[ring].statss,
-						       start));
-			s->tx_packets += packets;
-			s->tx_bytes += bytes;
-			s->tx_dropped += tx_dropped;
-		}
-	}
+	if (priv->tx)
+		gve_add_tx_ring_range_stats(priv, 0, gve_num_tx_queues(priv),
+					    &s->tx_packets, &s->tx_bytes);
+}
 
-	if (priv->adapter->mailbox_mode) {
-		struct gve_hw_link_stats mbx_link_stats;
-		struct gve_adapter *adapter = priv->adapter;
+static void gve_get_ring_err_stats(struct gve_priv *priv,
+				   struct gve_ring_err_stats *err_stats)
+{
+	int ring;
+
+	if (!priv->rx)
+		return;
+
+	for (ring = 0; ring < priv->rx_cfg.num_queues; ring++) {
+		struct gve_rx_ring *rx = &priv->rx[ring];
+		unsigned int start;
+		u64 rx_alloc_fails;
 
 		do {
-			start = u64_stats_fetch_begin(&adapter->mbx_link_stats_sync);
-			mbx_link_stats = adapter->mbx_link_stats;
-		} while (u64_stats_fetch_retry(&adapter->mbx_link_stats_sync, start));
+			start = u64_stats_fetch_begin(&rx->statss);
+			rx_alloc_fails = rx->rx_skb_alloc_fail +
+					 rx->rx_buf_alloc_fail;
+		} while (u64_stats_fetch_retry(&rx->statss, start));
 
-		s->rx_missed_errors = mbx_link_stats.no_rx_buffer_drops;
-		s->rx_errors = mbx_link_stats.rx_errors;
-		s->tx_errors = mbx_link_stats.tx_errors;
-		s->rx_length_errors = mbx_link_stats.rx_length_errors;
-		s->rx_dropped += mbx_link_stats.rx_dropped;
-		s->tx_dropped += mbx_link_stats.tx_dropped;
+		err_stats->rx_alloc_fails += rx_alloc_fails;
 	}
+}
+
+static void gve_get_stats(struct net_device *dev, struct rtnl_link_stats64 *s)
+{
+	struct gve_priv *priv = netdev_priv(dev);
+
+	spin_lock_bh(&priv->stats_lock);
+	gve_get_ring_stats(priv, s);
+	gve_add_base_stats(priv, s);
+	spin_unlock_bh(&priv->stats_lock);
 }
 
 static int gve_alloc_flow_rule_caches(struct gve_priv *priv)
@@ -133,24 +159,17 @@ static int gve_alloc_flow_rule_caches(struct gve_priv *priv)
 	if (!priv->max_flow_rules)
 		return 0;
 
-	priv->flow_rules_bitmap = bitmap_zalloc(priv->max_flow_rules, GFP_KERNEL);
-	if (!priv->flow_rules_bitmap) {
-		dev_err(&priv->pdev->dev, "Cannot alloc flow rules bitmap\n");
-		return -ENOMEM;
-	}
-
 	flow_rules_cache->rules_cache =
 		kvzalloc_objs(*flow_rules_cache->rules_cache,
 			      GVE_FLOW_RULES_CACHE_SIZE);
 	if (!flow_rules_cache->rules_cache) {
 		dev_err(&priv->pdev->dev, "Cannot alloc flow rules cache\n");
-		err = -ENOMEM;
-		goto free_bitmap;
+		return -ENOMEM;
 	}
 
 	flow_rules_cache->rule_ids_cache =
-		kvcalloc(GVE_FLOW_RULE_IDS_CACHE_SIZE, sizeof(*flow_rules_cache->rule_ids_cache),
-			 GFP_KERNEL);
+		kvzalloc_objs(*flow_rules_cache->rule_ids_cache,
+			      GVE_FLOW_RULE_IDS_CACHE_SIZE);
 	if (!flow_rules_cache->rule_ids_cache) {
 		dev_err(&priv->pdev->dev, "Cannot alloc flow rule ids cache\n");
 		err = -ENOMEM;
@@ -162,9 +181,6 @@ static int gve_alloc_flow_rule_caches(struct gve_priv *priv)
 free_rules_cache:
 	kvfree(flow_rules_cache->rules_cache);
 	flow_rules_cache->rules_cache = NULL;
-free_bitmap:
-	bitmap_free(priv->flow_rules_bitmap);
-	priv->flow_rules_bitmap = NULL;
 	return err;
 }
 
@@ -172,45 +188,18 @@ static void gve_free_flow_rule_caches(struct gve_priv *priv)
 {
 	struct gve_flow_rules_cache *flow_rules_cache = &priv->flow_rules_cache;
 
-	bitmap_free(priv->flow_rules_bitmap);
-	priv->flow_rules_bitmap = NULL;
 	kvfree(flow_rules_cache->rule_ids_cache);
 	flow_rules_cache->rule_ids_cache = NULL;
 	kvfree(flow_rules_cache->rules_cache);
 	flow_rules_cache->rules_cache = NULL;
 }
 
-int gve_configure_rss(struct gve_priv *priv,
-		      struct ethtool_rxfh_param *rxfh)
-{
-	const struct gve_ctrl_ops *ops = priv->adapter->ctrl_ops;
-	struct ethtool_rxfh_param local_rxfh;
-
-	if (!ops->configure_rss)
-		return -EOPNOTSUPP;
-
-	memcpy(&local_rxfh, rxfh, sizeof(local_rxfh));
-
-	if (local_rxfh.indir) {
-		if (rxfh->indir_size != priv->rss_lut_size)
-			return -EINVAL;
-	} else if (priv->cache_rss_config) {
-		local_rxfh.indir = priv->rss_config.hash_lut;
-	}
-
-	if (local_rxfh.key) {
-		if (rxfh->key_size != priv->rss_key_size)
-			return -EINVAL;
-	} else if (priv->cache_rss_config) {
-		local_rxfh.key = priv->rss_config.hash_key;
-	}
-
-	return ops->configure_rss(priv->adapter, &local_rxfh);
-}
-
 static int gve_alloc_rss_config_cache(struct gve_priv *priv)
 {
 	struct gve_rss_config *rss_config = &priv->rss_config;
+
+	if (!priv->cache_rss_config)
+		return 0;
 
 	rss_config->hash_key = kcalloc(priv->rss_key_size,
 				       sizeof(rss_config->hash_key[0]),
@@ -218,9 +207,8 @@ static int gve_alloc_rss_config_cache(struct gve_priv *priv)
 	if (!rss_config->hash_key)
 		return -ENOMEM;
 
-	rss_config->hash_lut = kcalloc(priv->rss_lut_size,
-				       sizeof(rss_config->hash_lut[0]),
-				       GFP_KERNEL);
+	rss_config->hash_lut = kzalloc_objs(rss_config->hash_lut[0],
+					    priv->rss_lut_size);
 	if (!rss_config->hash_lut)
 		goto free_rss_key_cache;
 
@@ -242,7 +230,7 @@ static void gve_free_rss_config_cache(struct gve_priv *priv)
 	memset(rss_config, 0, sizeof(*rss_config));
 }
 
-int gve_alloc_counter_array(struct gve_priv *priv)
+static int gve_alloc_counter_array(struct gve_priv *priv)
 {
 	priv->counter_array =
 		dma_alloc_coherent(&priv->pdev->dev,
@@ -255,7 +243,7 @@ int gve_alloc_counter_array(struct gve_priv *priv)
 	return 0;
 }
 
-void gve_free_counter_array(struct gve_priv *priv)
+static void gve_free_counter_array(struct gve_priv *priv)
 {
 	if (!priv->counter_array)
 		return;
@@ -267,22 +255,46 @@ void gve_free_counter_array(struct gve_priv *priv)
 	priv->counter_array = NULL;
 }
 
+static int gve_alloc_irq_db_indices(struct gve_priv *priv)
+{
+	priv->irq_db_indices =
+		dma_alloc_coherent(&priv->pdev->dev,
+				   priv->num_ntfy_blks *
+				   sizeof(*priv->irq_db_indices),
+				   &priv->irq_db_indices_bus, GFP_KERNEL);
+	if (!priv->irq_db_indices)
+		return -ENOMEM;
+
+	return 0;
+}
+
+static void gve_free_irq_db_indices(struct gve_priv *priv)
+{
+	if (!priv->irq_db_indices)
+		return;
+
+	dma_free_coherent(&priv->pdev->dev, priv->num_ntfy_blks *
+			  sizeof(*priv->irq_db_indices),
+			  priv->irq_db_indices, priv->irq_db_indices_bus);
+	priv->irq_db_indices = NULL;
+}
+
 /* NIC requests to report stats */
 static void gve_stats_report_task(struct work_struct *work)
 {
 	struct gve_priv *priv = container_of(work, struct gve_priv,
 					     stats_report_task);
-	if (gve_get_do_report_stats(priv->adapter)) {
+	if (gve_get_do_report_stats(priv)) {
 		gve_handle_report_stats(priv);
-		gve_clear_do_report_stats(priv->adapter);
+		gve_clear_do_report_stats(priv);
 	}
 }
 
 static void gve_stats_report_schedule(struct gve_priv *priv)
 {
-	if (!gve_get_probe_in_progress(priv->adapter) &&
-	    !gve_get_reset_in_progress(priv->adapter)) {
-		gve_set_do_report_stats(priv->adapter);
+	if (!gve_get_probe_in_progress(priv) &&
+	    !gve_get_reset_in_progress(priv)) {
+		gve_set_do_report_stats(priv);
 		queue_work(priv->gve_wq, &priv->stats_report_task);
 	}
 }
@@ -325,6 +337,7 @@ static void gve_free_stats_report(struct gve_priv *priv)
 		return;
 
 	timer_delete_sync(&priv->stats_report_timer);
+	cancel_work_sync(&priv->stats_report_task);
 	dma_free_coherent(&priv->pdev->dev, priv->stats_report_len,
 			  priv->stats_report, priv->stats_report_bus);
 	priv->stats_report = NULL;
@@ -480,7 +493,8 @@ int gve_napi_poll_dqo(struct napi_struct *napi, int budget)
 	return work_done;
 }
 
-static void gve_free_notify_blocks(struct gve_priv *priv) {
+static void gve_free_notify_blocks(struct gve_priv *priv)
+{
 	pci_disable_msix(priv->pdev);
 	kvfree(priv->ntfy_blocks);
 	priv->ntfy_blocks = NULL;
@@ -509,8 +523,6 @@ static int gve_alloc_notify_blocks(struct gve_priv *priv)
 		return -ENOMEM;
 	for (i = 0; i < num_vecs_requested; i++)
 		priv->msix_vectors[i].entry = i;
-
-	/* Enable range */
 	vecs_enabled = pci_enable_msix_range(priv->pdev, priv->msix_vectors,
 					     GVE_MIN_MSIX, num_vecs_requested);
 	if (vecs_enabled < 0) {
@@ -519,14 +531,13 @@ static int gve_alloc_notify_blocks(struct gve_priv *priv)
 		err = vecs_enabled;
 		goto abort;
 	}
-
-	/* Shrink max queues according to number of vectors */
 	if (vecs_enabled != num_vecs_requested) {
 		int new_num_ntfy_blks = (vecs_enabled - 1) & ~0x1;
 		int vecs_per_type = new_num_ntfy_blks / 2;
 		int vecs_left = new_num_ntfy_blks % 2;
 
 		priv->num_ntfy_blks = new_num_ntfy_blks;
+		priv->mgmt_msix_idx = priv->num_ntfy_blks;
 		priv->tx_cfg.max_queues = min_t(int, priv->tx_cfg.max_queues,
 						vecs_per_type);
 		priv->rx_cfg.max_queues = min_t(int, priv->rx_cfg.max_queues,
@@ -539,8 +550,6 @@ static int gve_alloc_notify_blocks(struct gve_priv *priv)
 			priv->tx_cfg.num_queues = priv->tx_cfg.max_queues;
 		if (priv->rx_cfg.num_queues > priv->rx_cfg.max_queues)
 			priv->rx_cfg.num_queues = priv->rx_cfg.max_queues;
-		if (priv->mgmt_msix_idx > priv->num_ntfy_blks)
-			priv->mgmt_msix_idx = priv->num_ntfy_blks;
 	}
 
 	priv->ntfy_blocks = kvzalloc(priv->num_ntfy_blks *
@@ -556,28 +565,48 @@ abort:
 	return err;
 }
 
+static void gve_teardown_notify_blocks(struct gve_priv *priv)
+{
+	const struct gve_ctrl_ops *ops = priv->ctrl_ops;
+	int i;
+
+	ops->teardown_mgmt_irq(priv);
+
+	if (!priv->ntfy_blocks)
+		return;
+
+	for (i = 0; i < priv->num_ntfy_blks; i++) {
+		struct gve_notify_block *block = &priv->ntfy_blocks[i];
+		int msix_idx = gve_ntfy_to_msix_idx(priv, i);
+
+		if (!block->irq_requested)
+			continue;
+
+		irq_set_affinity_hint(priv->msix_vectors[msix_idx].vector,
+				      NULL);
+		free_irq(priv->msix_vectors[msix_idx].vector, block);
+		block->irq_requested = false;
+	}
+}
 
 static int gve_setup_notify_blocks(struct gve_priv *priv)
 {
-	const struct gve_ctrl_ops *ops = priv->adapter->ctrl_ops;
+	const struct gve_ctrl_ops *ops = priv->ctrl_ops;
 	const struct cpumask *node_mask;
 	unsigned int cur_cpu;
-	int i, j;
+	int i;
 	int err;
 
 	/* Setup Management Vector */
-	if (ops->setup_mgmt_irq) {
-		err = ops->setup_mgmt_irq(priv->adapter);
-		if (err) {
-			dev_err(&priv->pdev->dev,
-				"Did not receive management vector.\n");
-			return err;
-		}
+	err = ops->setup_mgmt_irq(priv);
+	if (err) {
+		dev_err(&priv->pdev->dev,
+			"Did not receive management vector.\n");
+		return err;
 	}
 
 	node_mask = gve_get_node_mask(priv);
 	cur_cpu = cpumask_first(node_mask);
-	/* Setup the other blocks */
 	for (i = 0; i < priv->num_ntfy_blks; i++) {
 		struct gve_notify_block *block = &priv->ntfy_blocks[i];
 		int msix_idx = gve_ntfy_to_msix_idx(priv, i);
@@ -590,10 +619,11 @@ static int gve_setup_notify_blocks(struct gve_priv *priv)
 				  IRQF_NO_AUTOEN, block->name, block);
 		if (err) {
 			dev_err(&priv->pdev->dev,
-				"Failed to receive msix vector %d\n", i);
-			goto abort_with_some_ntfy_blocks;
+				"Failed to receive msix vector %d\n", msix_idx);
+			goto abort;
 		}
 		block->irq = priv->msix_vectors[msix_idx].vector;
+		block->irq_requested = true;
 		irq_set_affinity_and_hint(block->irq,
 					  cpumask_of(cur_cpu));
 
@@ -602,47 +632,78 @@ static int gve_setup_notify_blocks(struct gve_priv *priv)
 		 * starting RX queue affinities. TX and RX queues of the same
 		 * index share affinity.
 		 */
-		if (cur_cpu >= nr_cpu_ids ||
-		    (i + 1) == priv->tx_cfg.max_queues)
+		if (cur_cpu >= nr_cpu_ids || (i + 1) == priv->tx_cfg.max_queues)
 			cur_cpu = cpumask_first(node_mask);
 	}
-
 	return 0;
-abort_with_some_ntfy_blocks:
-	for (j = 0; j < i; j++) {
-		struct gve_notify_block *block = &priv->ntfy_blocks[j];
-		int msix_idx = gve_ntfy_to_msix_idx(priv, j);
 
-		irq_set_affinity_hint(priv->msix_vectors[msix_idx].vector,
-				      NULL);
-		free_irq(priv->msix_vectors[msix_idx].vector, block);
-		block->irq = 0;
-	}
-	if (ops->teardown_mgmt_irq)
-		ops->teardown_mgmt_irq(priv->adapter);
+abort:
+	gve_teardown_notify_blocks(priv);
 	return err;
 }
 
-static void gve_teardown_notify_blocks(struct gve_priv *priv)
+static void gve_tx_get_curr_alloc_cfg(struct gve_priv *priv,
+				      struct gve_tx_alloc_rings_cfg *cfg)
 {
-	const struct gve_ctrl_ops *ops = priv->adapter->ctrl_ops;
-	int i;
+	cfg->qcfg = &priv->tx_cfg;
+	cfg->raw_addressing = !gve_is_qpl(priv);
+	cfg->ring_size = priv->tx_desc_cnt;
+	cfg->pages_per_qpl = priv->tx_pages_per_qpl;
+	cfg->num_xdp_rings = cfg->qcfg->num_xdp_queues;
+	cfg->tx = priv->tx;
+}
 
-	if (!priv->ntfy_blocks)
-		return;
+static void gve_rx_get_curr_alloc_cfg(struct gve_priv *priv,
+				      struct gve_rx_alloc_rings_cfg *cfg)
+{
+	cfg->qcfg_rx = &priv->rx_cfg;
+	cfg->qcfg_tx = &priv->tx_cfg;
+	cfg->raw_addressing = !gve_is_qpl(priv);
+	cfg->enable_header_split = priv->header_split_enabled;
+	cfg->ring_size = priv->rx_desc_cnt;
+	cfg->pages_per_qpl = priv->rx_pages_per_qpl;
+	cfg->packet_buffer_size = priv->rx_cfg.packet_buffer_size;
+	cfg->rx = priv->rx;
+	cfg->xdp = !!cfg->qcfg_tx->num_xdp_queues;
+}
 
-	for (i = 0; i < priv->num_ntfy_blks; i++) {
-		struct gve_notify_block *block = &priv->ntfy_blocks[i];
-		int msix_idx = gve_ntfy_to_msix_idx(priv, i);
+void gve_get_curr_alloc_cfgs(struct gve_priv *priv,
+			     struct gve_tx_alloc_rings_cfg *tx_alloc_cfg,
+			     struct gve_rx_alloc_rings_cfg *rx_alloc_cfg)
+{
+	gve_tx_get_curr_alloc_cfg(priv, tx_alloc_cfg);
+	gve_rx_get_curr_alloc_cfg(priv, rx_alloc_cfg);
+}
 
-		irq_set_affinity_hint(priv->msix_vectors[msix_idx].vector,
-				      NULL);
-		free_irq(priv->msix_vectors[msix_idx].vector, block);
-		block->irq = 0;
+static void gve_queues_mem_free(struct gve_priv *priv,
+				struct gve_tx_alloc_rings_cfg *tx_cfg,
+				struct gve_rx_alloc_rings_cfg *rx_cfg)
+{
+	if (gve_is_gqi(priv)) {
+		gve_tx_free_rings_gqi(priv, tx_cfg);
+		gve_rx_free_rings_gqi(priv, rx_cfg);
+	} else {
+		gve_tx_free_rings_dqo(priv, tx_cfg);
+		gve_rx_free_rings_dqo(priv, rx_cfg);
 	}
+}
 
-	if (ops->teardown_mgmt_irq)
-		ops->teardown_mgmt_irq(priv->adapter);
+static void gve_queues_mem_remove(struct gve_priv *priv)
+{
+	struct gve_tx_alloc_rings_cfg tx_alloc_cfg = {0};
+	struct gve_rx_alloc_rings_cfg rx_alloc_cfg = {0};
+
+	gve_get_curr_alloc_cfgs(priv, &tx_alloc_cfg, &rx_alloc_cfg);
+
+	spin_lock_bh(&priv->stats_lock);
+	gve_get_ring_stats(priv, &priv->base_net_stats);
+	gve_get_ring_err_stats(priv, &priv->base_ring_err_stats);
+
+	priv->tx = NULL;
+	priv->rx = NULL;
+	spin_unlock_bh(&priv->stats_lock);
+
+	gve_queues_mem_free(priv, &tx_alloc_cfg, &rx_alloc_cfg);
 }
 
 static void gve_free_control_plane_resources(struct gve_priv *priv)
@@ -653,6 +714,9 @@ static void gve_free_control_plane_resources(struct gve_priv *priv)
 	kvfree(priv->ptype_lut_dqo);
 	priv->ptype_lut_dqo = NULL;
 
+	gve_teardown_clock(priv);
+	gve_free_irq_db_indices(priv);
+	gve_free_counter_array(priv);
 	gve_free_notify_blocks(priv);
 	gve_free_stats_report(priv);
 	gve_free_rss_config_cache(priv);
@@ -669,10 +733,16 @@ static int gve_alloc_control_plane_resources(struct gve_priv *priv)
 	err = gve_alloc_rss_config_cache(priv);
 	if (err)
 		goto abort;
+	err = gve_alloc_notify_blocks(priv);
+	if (err)
+		goto abort;
 	err = gve_alloc_stats_report(priv);
 	if (err)
 		goto abort;
-	err = gve_alloc_notify_blocks(priv);
+	err = gve_alloc_counter_array(priv);
+	if (err)
+		goto abort;
+	err = gve_alloc_irq_db_indices(priv);
 	if (err)
 		goto abort;
 
@@ -684,11 +754,11 @@ static int gve_alloc_control_plane_resources(struct gve_priv *priv)
 		}
 	}
 
- 	priv->xsk_pools = bitmap_zalloc(priv->rx_cfg.max_queues, GFP_KERNEL);
- 	if (!priv->xsk_pools) {
- 		err = -ENOMEM;
- 		goto abort;
- 	}
+	priv->xsk_pools = bitmap_zalloc(priv->rx_cfg.max_queues, GFP_KERNEL);
+	if (!priv->xsk_pools) {
+		err = -ENOMEM;
+		goto abort;
+	}
 
 	return 0;
 abort:
@@ -698,27 +768,29 @@ abort:
 
 static int gve_setup_control_plane_resources(struct gve_priv *priv)
 {
-	const struct gve_ctrl_ops *ops = priv->adapter->ctrl_ops;
-	int err = 0;
+	const struct gve_ctrl_ops *ops = priv->ctrl_ops;
+	int err;
 
-	if (!ops->request_db_info)
-		return -ENOENT;
-	err = ops->request_db_info(priv->adapter);
+	err = ops->request_db_info(priv);
 	if (err) {
 		dev_err(&priv->pdev->dev, "Failed to get db info");
 		return err;
 	}
 
 	if (!gve_is_gqi(priv)) {
-		if (!ops->get_ptype_map) {
-			err = -ENOENT;
-			goto release_db_resources;
-		}
-		err = ops->get_ptype_map(priv->adapter);
+		err = ops->get_ptype_map(priv);
 		if (err) {
 			dev_err(&priv->pdev->dev,
 				"Failed to get ptype map: err=%d\n", err);
 			goto release_db_resources;
+		}
+	}
+
+	if (priv->nic_timestamp_supported) {
+		err = gve_init_clock(priv);
+		if (err) {
+			dev_warn(&priv->pdev->dev, "Failed to init clock, continuing without PTP support");
+			err = 0;
 		}
 	}
 
@@ -728,73 +800,84 @@ static int gve_setup_control_plane_resources(struct gve_priv *priv)
 		goto release_db_resources;
 	}
 
-	if (ops->setup_stats_report) {
-		err = ops->setup_stats_report(priv->adapter,
-					      priv->stats_report_len,
-					      priv->stats_report_bus,
-					      GVE_STATS_REPORT_TIMER_PERIOD);
-		if (err)
-			dev_err(&priv->pdev->dev,
-				"Failed to report stats: err=%d\n", err);
-	}
-	gve_set_device_resources_ok(priv->adapter);
+	err = ops->setup_stats_report(priv, priv->stats_report_len,
+				      priv->stats_report_bus,
+				      GVE_STATS_REPORT_TIMER_PERIOD);
+	if (err)
+		dev_err(&priv->pdev->dev,
+			"Failed to report stats: err=%d\n", err);
+
+	gve_set_device_resources_ok(priv);
 	return 0;
 
 release_db_resources:
-	if (ops->free_db_resources)
-		ops->free_db_resources(priv->adapter);
+	ops->release_db_resources(priv);
 	return err;
 }
 
 /**
- * Request the device to release any allocated shared resources.
+ * gve_teardown_control_plane_resources() - Request the device to release any
+ * shared allocated resources.
  *
- * If any part of the teardown step fails, the failure is documemented, but is
+ * @priv: Pointer to the GVE private device data structure.
+ *
+ * If any part of the teardown step fails, the failure is documented, but is
  * otherwise ignored. It is expected that a device reset is triggered
  * immediately after tearing down device resources, which would clear any
  * lingering state on the device.
  */
 static void gve_teardown_control_plane_resources(struct gve_priv *priv)
 {
-	const struct gve_ctrl_ops *ops = priv->adapter->ctrl_ops;
+	const struct gve_ctrl_ops *ops = priv->ctrl_ops;
 	int err;
 
+	if (priv->ptp)
+		ptp_cancel_worker_sync(priv->ptp->clock);
+
 	/* Tell device its resources are being freed */
-	if (gve_get_device_resources_ok(priv->adapter)) {
+	if (gve_get_device_resources_ok(priv)) {
 		err = gve_flow_rules_reset(priv);
 		if (err)
 			dev_err(&priv->pdev->dev,
 				"Failed to reset flow rules: err=%d\n", err);
 		/* detach the stats report */
-		if (ops->setup_stats_report) {
-			ops->setup_stats_report(priv->adapter, 0, 0x0,
-						GVE_STATS_REPORT_TIMER_PERIOD);
-			if (err)
-				dev_err(&priv->pdev->dev,
-					"Failed to detach stats report: err=%d\n", err);
-		}
-
-		if (ops->free_db_resources)
-			ops->free_db_resources(priv->adapter);
+		err = ops->setup_stats_report(priv, 0, 0x0,
+					      GVE_STATS_REPORT_TIMER_PERIOD);
+		if (err)
+			dev_err(&priv->pdev->dev,
+				"Failed to detach stats report: err=%d\n", err);
+		ops->release_db_resources(priv);
 	}
 
-	gve_clear_device_resources_ok(priv->adapter);
+	gve_clear_device_resources_ok(priv);
 }
 
-static void gve_uninit_priv(struct gve_priv *priv)
+/**
+ * gve_reset_device() - Reset the device
+ *
+ * @priv: Pointer to the GVE private device data structure.
+ *
+ * Once this returns, the device is guaranteed not to access any memory it
+ * shares with the driver, so it is safe for the caller to recycle it. Device
+ * commands in gve_teardown_control_plane_resources() can fail, in which case
+ * the hardware reset triggered by gve_adminq_free() is the only such
+ * guarantee.
+ */
+static void gve_reset_device(struct gve_priv *priv)
 {
-	struct gve_adapter *adapter = priv->adapter;
-
-	gve_teardown_notify_blocks(priv);
 	gve_teardown_control_plane_resources(priv);
-	adapter->ctrl_ops->free_ctrl_plane(adapter);
-	/*
-	 * Free any resources shared with the device only after we have a
+	gve_adminq_free(priv);
+}
+
+static void gve_teardown_device(struct gve_priv *priv)
+{
+	gve_reset_device(priv);
+	/* Free any resources shared with the device only after we have a
 	 * guarantee that the device will not try to access such resources.
-	 * Device commands in gve_teardown_control_plane_resources can fail, in
-	 * which case, device resources won't be relinquished until
-	 * free_ctrl_plane is called to trigger a device reset. */
+	 */
+	gve_teardown_notify_blocks(priv);
 	gve_free_control_plane_resources(priv);
+	gve_queues_mem_remove(priv);
 }
 
 static int gve_unregister_qpl(struct gve_priv *priv,
@@ -874,8 +957,6 @@ static int gve_register_qpls(struct gve_priv *priv)
 	int err;
 	int i;
 
-	priv->num_registered_pages = 0;
-
 	num_tx_qpls = gve_num_tx_qpls(&priv->tx_cfg, gve_is_qpl(priv));
 	num_rx_qpls = gve_num_rx_qpls(&priv->rx_cfg, gve_is_qpl(priv));
 
@@ -921,19 +1002,15 @@ static int gve_unregister_qpls(struct gve_priv *priv)
 
 static int gve_create_rings(struct gve_priv *priv)
 {
-	struct gve_adapter *adapter = priv->adapter;
 	int err;
 	int i;
 
-	if (adapter->ctrl_ops->create_queues) {
-		err = adapter->ctrl_ops->create_queues(adapter);
-		if (err) {
-			netif_err(priv, drv, priv->dev, "failed to create data queues\n");
-			/* This failure will trigger a reset - no need to clean
-			 * up
-			 */
-			return err;
-		}
+	err = priv->ctrl_ops->create_queues(priv);
+	if (err) {
+		/* This failure will trigger a reset - no need to clean
+		 * up
+		 */
+		return err;
 	}
 
 	if (gve_is_gqi(priv)) {
@@ -983,17 +1060,6 @@ static void gve_init_sync_stats(struct gve_priv *priv)
 		u64_stats_init(&priv->rx[i].statss);
 }
 
-static void gve_tx_get_curr_alloc_cfg(struct gve_priv *priv,
-				      struct gve_tx_alloc_rings_cfg *cfg)
-{
-	cfg->qcfg = &priv->tx_cfg;
-	cfg->raw_addressing = !gve_is_qpl(priv);
-	cfg->ring_size = priv->tx_desc_cnt;
-	cfg->pages_per_qpl = priv->tx_pages_per_qpl;
-	cfg->num_xdp_rings = cfg->qcfg->num_xdp_queues;
-	cfg->tx = priv->tx;
-}
-
 static void gve_tx_stop_rings(struct gve_priv *priv, int num_rings)
 {
 	int i;
@@ -1033,27 +1099,25 @@ void gve_update_num_qpl_pages(struct gve_priv *priv,
 		rx_alloc_cfg->pages_per_qpl = rx_alloc_cfg->ring_size;
 	} else if (priv->queue_format == GVE_DQO_QPL_FORMAT) {
 		/*
-		 * We want 2 pages per RX descriptor and half a page per TX descriptor,
-		 * which means the fraction ideal_tx_pages / (ideal_tx_pages + ideal_rx_pages)
-		 * of the pages we allocate should be for TX. Shrink proportionally as
-		 * necessary to avoid allocating more than max_registered_pages total pages.
+		 * We want 2 pages per RX descriptor and half a page per TX
+		 * descriptor, which means the fraction ideal_tx_pages /
+		 * (ideal_tx_pages + ideal_rx_pages) of the pages we allocate
+		 * should be for TX. Shrink proportionally as necessary to avoid
+		 * allocating more than max_registered_pages total pages.
 		 */
-		BUG_ON(tx_alloc_cfg->qcfg->num_queues == 0);
-		BUG_ON(rx_alloc_cfg->qcfg_rx->num_queues == 0);
 		tx_num_queues = tx_alloc_cfg->qcfg->num_queues;
 		rx_num_queues = rx_alloc_cfg->qcfg_rx->num_queues;
 
-		BUG_ON(tx_alloc_cfg->ring_size == 0);
-		BUG_ON(rx_alloc_cfg->ring_size == 0);
 		ideal_tx_pages = tx_alloc_cfg->ring_size * tx_num_queues / 2;
 		ideal_rx_pages = rx_alloc_cfg->ring_size * rx_num_queues * 2;
+		max_pages = min(priv->max_registered_pages,
+				ideal_tx_pages + ideal_rx_pages);
 
-		BUG_ON(priv->max_registered_pages == 0);
-		max_pages = min(priv->max_registered_pages, ideal_tx_pages + ideal_rx_pages);
-
-		tx_pages = (max_pages * ideal_tx_pages) / (ideal_tx_pages + ideal_rx_pages);
-		tx_alloc_cfg->pages_per_qpl = tx_pages / tx_num_queues;
-		rx_alloc_cfg->pages_per_qpl = (max_pages - tx_pages) / rx_num_queues;
+		tx_pages = div64_u64(max_pages * ideal_tx_pages,
+				     ideal_tx_pages + ideal_rx_pages);
+		tx_alloc_cfg->pages_per_qpl = div_u64(tx_pages, tx_num_queues);
+		rx_alloc_cfg->pages_per_qpl = div_u64(max_pages - tx_pages,
+						      rx_num_queues);
 	}
 }
 
@@ -1089,44 +1153,14 @@ free_tx:
 	return err;
 }
 
-static int gve_destroy_rings(struct gve_adapter *adapter)
+static int gve_destroy_rings(struct gve_priv *priv)
 {
-	struct gve_priv *priv = adapter->priv;
-	int num_tx_queues = gve_num_tx_queues(priv);
 	int err;
 
-	if (!priv->adapter->mailbox_mode) {
-	err = gve_adminq_destroy_tx_queues(priv, 0, num_tx_queues);
-	if (err) {
-		netif_err(priv, drv, priv->dev,
-			  "failed to destroy tx queues\n");
-		/* This failure will trigger a reset - no need to clean up */
-		return err;
-	}
-	netif_dbg(priv, drv, priv->dev, "destroyed tx queues\n");
-	err = gve_adminq_destroy_rx_queues(priv, priv->rx_cfg.num_queues);
-	if (err) {
-		netif_err(priv, drv, priv->dev,
-			  "failed to destroy rx queues\n");
-		/* This failure will trigger a reset - no need to clean up */
-		return err;
-	}
-	netif_dbg(priv, drv, priv->dev, "destroyed rx queues\n");
-	}
-	return 0;
-}
+	err = priv->ctrl_ops->destroy_queues(priv);
 
-static void gve_queues_mem_free(struct gve_priv *priv,
-				struct gve_tx_alloc_rings_cfg *tx_cfg,
-				struct gve_rx_alloc_rings_cfg *rx_cfg)
-{
-	if (gve_is_gqi(priv)) {
-		gve_tx_free_rings_gqi(priv, tx_cfg);
-		gve_rx_free_rings_gqi(priv, rx_cfg);
-	} else {
-		gve_tx_free_rings_dqo(priv, tx_cfg);
-		gve_rx_free_rings_dqo(priv, rx_cfg);
-	}
+	/* A failure will trigger a reset - no need to clean up */
+	return err;
 }
 
 int gve_alloc_page(struct gve_priv *priv, struct device *dev,
@@ -1225,7 +1259,7 @@ free_qpl:
  */
 void gve_schedule_reset(struct gve_priv *priv)
 {
-	gve_set_do_reset(priv->adapter);
+	gve_set_do_reset(priv);
 	queue_work(priv->gve_wq, &priv->service_task);
 }
 
@@ -1349,28 +1383,6 @@ static void gve_drain_page_cache(struct gve_priv *priv)
 		page_frag_cache_drain(&priv->rx[i].page_cache);
 }
 
-static void gve_rx_get_curr_alloc_cfg(struct gve_priv *priv,
-				      struct gve_rx_alloc_rings_cfg *cfg)
-{
-	cfg->qcfg_rx = &priv->rx_cfg;
-	cfg->qcfg_tx = &priv->tx_cfg;
-	cfg->raw_addressing = !gve_is_qpl(priv);
-	cfg->enable_header_split = priv->header_split_enabled;
-	cfg->ring_size = priv->rx_desc_cnt;
-	cfg->pages_per_qpl = priv->rx_pages_per_qpl;
-	cfg->packet_buffer_size = priv->rx_cfg.packet_buffer_size;
-	cfg->rx = priv->rx;
-	cfg->xdp = !!cfg->qcfg_tx->num_xdp_queues;
-}
-
-void gve_get_curr_alloc_cfgs(struct gve_priv *priv,
-			     struct gve_tx_alloc_rings_cfg *tx_alloc_cfg,
-			     struct gve_rx_alloc_rings_cfg *rx_alloc_cfg)
-{
-	gve_tx_get_curr_alloc_cfg(priv, tx_alloc_cfg);
-	gve_rx_get_curr_alloc_cfg(priv, rx_alloc_cfg);
-}
-
 static void gve_rx_start_ring(struct gve_priv *priv, int i)
 {
 	if (gve_is_gqi(priv))
@@ -1406,24 +1418,46 @@ static void gve_rx_stop_rings(struct gve_priv *priv, int num_rings)
 		gve_rx_stop_ring(priv, i);
 }
 
-static void gve_queues_mem_remove(struct gve_priv *priv)
+static void gve_queues_stop(struct gve_priv *priv)
 {
-	struct gve_tx_alloc_rings_cfg tx_alloc_cfg = {0};
-	struct gve_rx_alloc_rings_cfg rx_alloc_cfg = {0};
+	gve_unreg_xdp_info(priv);
+	gve_drain_page_cache(priv);
 
-	gve_get_curr_alloc_cfgs(priv, &tx_alloc_cfg, &rx_alloc_cfg);
-	gve_queues_mem_free(priv, &tx_alloc_cfg, &rx_alloc_cfg);
-	priv->tx = NULL;
-	priv->rx = NULL;
+	timer_delete_sync(&priv->stats_report_timer);
+	cancel_work_sync(&priv->stats_report_task);
+
+	gve_tx_stop_rings(priv, gve_num_tx_queues(priv));
+	gve_rx_stop_rings(priv, priv->rx_cfg.num_queues);
+}
+
+static void gve_handle_link_status(struct gve_priv *priv)
+{
+	bool link_up;
+
+	netdev_assert_locked(priv->dev);
+
+	if (!gve_get_napi_enabled(priv))
+		return;
+
+	link_up = READ_ONCE(priv->link_up);
+	if (link_up == netif_carrier_ok(priv->dev))
+		return;
+
+	if (link_up) {
+		netdev_info(priv->dev, "Device link is up.\n");
+		netif_carrier_on(priv->dev);
+	} else {
+		netdev_info(priv->dev, "Device link is down.\n");
+		netif_carrier_off(priv->dev);
+	}
 }
 
 static void gve_turnup_and_check_status(struct gve_priv *priv)
 {
-	const struct gve_ctrl_ops *ops = priv->adapter->ctrl_ops;
+	const struct gve_ctrl_ops *ops = priv->ctrl_ops;
 
 	gve_turnup(priv);
-	if (ops->report_link_status)
-		ops->report_link_status(priv->adapter);
+	ops->report_link_status(priv);
 	gve_handle_link_status(priv);
 }
 
@@ -1438,6 +1472,7 @@ static int gve_queues_start(struct gve_priv *priv,
 	int err;
 
 	/* Record new resources into priv */
+	spin_lock_bh(&priv->stats_lock);
 	priv->tx = tx_alloc_cfg->tx;
 	priv->rx = rx_alloc_cfg->rx;
 
@@ -1449,21 +1484,24 @@ static int gve_queues_start(struct gve_priv *priv,
 	priv->rx_desc_cnt = rx_alloc_cfg->ring_size;
 	priv->tx_pages_per_qpl = tx_alloc_cfg->pages_per_qpl;
 	priv->rx_pages_per_qpl = rx_alloc_cfg->pages_per_qpl;
+	priv->header_split_enabled = rx_alloc_cfg->enable_header_split;
+	priv->rx_cfg.packet_buffer_size = rx_alloc_cfg->packet_buffer_size;
+	gve_init_sync_stats(priv);
+	spin_unlock_bh(&priv->stats_lock);
 
 	gve_tx_start_rings(priv, gve_num_tx_queues(priv));
 	gve_rx_start_rings(priv, rx_alloc_cfg->qcfg_rx->num_queues);
-	gve_init_sync_stats(priv);
 
 	err = netif_set_real_num_tx_queues(dev, priv->tx_cfg.num_queues);
 	if (err)
-		goto stop_and_free_rings;
+		goto stop_rings;
 	err = netif_set_real_num_rx_queues(dev, priv->rx_cfg.num_queues);
 	if (err)
-		goto stop_and_free_rings;
+		goto stop_rings;
 
 	err = gve_reg_xdp_info(priv, dev);
 	if (err)
-		goto stop_and_free_rings;
+		goto stop_rings;
 
 	if (rx_alloc_cfg->reset_rss) {
 		err = gve_init_rss_config(priv, priv->rx_cfg.num_queues);
@@ -1475,53 +1513,37 @@ static int gve_queues_start(struct gve_priv *priv,
 	if (err)
 		goto reset;
 
-	priv->header_split_enabled = rx_alloc_cfg->enable_header_split;
-	priv->rx_cfg.packet_buffer_size = rx_alloc_cfg->packet_buffer_size;
-
 	err = gve_create_rings(priv);
 	if (err)
 		goto reset;
 
-	gve_set_device_rings_ok(priv->adapter);
+	gve_set_device_rings_ok(priv);
 
 	if (gve_get_report_stats(priv))
 		mod_timer(&priv->stats_report_timer,
 			  round_jiffies(jiffies +
 				msecs_to_jiffies(priv->stats_report_timer_period)));
 
-	//gve_turnup(priv);
 	gve_turnup_and_check_status(priv);
-	if (!priv->adapter->mailbox_mode)
-		queue_work(priv->gve_wq, &priv->service_task);
+	/* Also kick the service task. When the queues come back up after
+	 * gve_reset() or resume, this handles a reset requested while the
+	 * service task was disabled.
+	 */
+	queue_work(priv->gve_wq, &priv->service_task);
 	priv->interface_up_cnt++;
 	return 0;
 
 reset:
-	WARN(gve_reset(priv), "Failed to reset");
-	/* return the original error */
+	if (gve_get_reset_in_progress(priv))
+		goto stop_rings;
+
+	/* Attempt to reset. If reset is successful, gve_queues_start was
+	 * successful with the new config.
+	 */
+	return gve_reset(priv, false);
+stop_rings:
+	gve_queues_stop(priv);
 	return err;
-stop_and_free_rings:
-	gve_tx_stop_rings(priv, gve_num_tx_queues(priv));
-	gve_rx_stop_rings(priv, priv->rx_cfg.num_queues);
-	gve_queues_mem_remove(priv);
-	return err;
-}
-
-void gve_handle_link_status(struct gve_priv *priv)
-{
-	if (!gve_get_napi_enabled(priv->adapter))
-		return;
-
-	if (priv->link_up == netif_carrier_ok(priv->dev))
-		return;
-
-	if (priv->link_up) {
-		netdev_info(priv->dev, "Device link is up.\n");
-		netif_carrier_on(priv->dev);
-	} else {
-		netdev_info(priv->dev, "Device link is down.\n");
-		netif_carrier_off(priv->dev);
-	}
 }
 
 static int gve_open(struct net_device *dev)
@@ -1531,68 +1553,54 @@ static int gve_open(struct net_device *dev)
 	struct gve_priv *priv = netdev_priv(dev);
 	int err;
 
+	if (!gve_get_device_resources_ok(priv)) {
+		dev_err(&priv->pdev->dev,
+			"Attempting to open netdev without resources. Device must be reset.");
+		return -ENODEV;
+	}
+
 	gve_get_curr_alloc_cfgs(priv, &tx_alloc_cfg, &rx_alloc_cfg);
 
 	err = gve_queues_mem_alloc(priv, &tx_alloc_cfg, &rx_alloc_cfg);
 	if (err)
 		return err;
 
-	/* No need to free on error: ownership of resources is lost after
-	 * calling gve_queues_start.
-	 */
 	err = gve_queues_start(priv, &tx_alloc_cfg, &rx_alloc_cfg);
-	if (err)
+	if (err) {
+		gve_queues_mem_remove(priv);
 		return err;
+	}
 
-	gve_handle_link_status(priv);
-	dev_info(&priv->pdev->dev, "returning successfull from %s\n", __func__);
 	return 0;
-}
-
-static void gve_queues_stop(struct gve_priv *priv)
-{
-	gve_turndown(priv);
-
-	gve_unreg_xdp_info(priv);
-	gve_drain_page_cache(priv);
-
-	timer_delete_sync(&priv->stats_report_timer);
-
-	gve_tx_stop_rings(priv, gve_num_tx_queues(priv));
-	gve_rx_stop_rings(priv, priv->rx_cfg.num_queues);
 }
 
 static int gve_close(struct net_device *dev)
 {
 	struct gve_priv *priv = netdev_priv(dev);
-	const struct gve_ctrl_ops *ops;
 	int err;
 
-	ops = priv->adapter->ctrl_ops;
-
-	gve_queues_stop(priv);
+	gve_turndown(priv);
 
 	/* Surrender to reset if the queue destroying adminq cmds fail. Reset
 	 * will not re-enable the interface.
 	 */
-	if (gve_get_device_rings_ok(priv->adapter)) {
-		if (ops->destroy_queues) {
-			err = ops->destroy_queues(priv->adapter);
-			if (err)
-				goto reset;
-		}
+	if (gve_get_device_rings_ok(priv)) {
+		gve_clear_device_rings_ok(priv);
+		err = gve_destroy_rings(priv);
+		if (err)
+			goto reset;
 		err = gve_unregister_qpls(priv);
 		if (err)
 			goto reset;
-		gve_clear_device_rings_ok(priv->adapter);
 	}
 
+	gve_queues_stop(priv);
 	gve_queues_mem_remove(priv);
 	priv->interface_down_cnt++;
 	return 0;
 
 reset:
-	WARN(gve_reset(priv), "Failed to reset");
+	err = gve_reset(priv, true);
 	return err;
 }
 
@@ -1640,8 +1648,7 @@ static int gve_set_xdp(struct gve_priv *priv, struct bpf_prog *prog,
 		bpf_prog_put(old_prog);
 
 out:
-	if (priv->adapter->ctrl_ops->report_link_status)
-		priv->adapter->ctrl_ops->report_link_status(priv->adapter);
+	priv->ctrl_ops->report_link_status(priv);
 	gve_handle_link_status(priv);
 	return err;
 }
@@ -1687,18 +1694,20 @@ static int gve_xsk_pool_enable(struct net_device *dev,
 	if (!priv->xdp_prog || !netif_running(dev))
 		return 0;
 
-	if (gve_is_qpl(priv)) {
-		err = gve_reg_xsk_pool(priv, dev, pool, qid);
-		if (err)
-			goto err_xsk_pool_dma_mapped;
-	} else {
-		/* Stop and start RDA queues to repost buffers. */
+	err = gve_reg_xsk_pool(priv, dev, pool, qid);
+	if (err)
+		goto err_xsk_pool_dma_mapped;
+
+	/* Stop and start RDA queues to repost buffers. */
+	if (!gve_is_qpl(priv)) {
 		err = gve_configure_rings_xdp(priv, priv->rx_cfg.num_queues);
 		if (err)
-			goto err_xsk_pool_dma_mapped;
+			goto err_xsk_pool_registered;
 	}
 	return 0;
 
+err_xsk_pool_registered:
+	gve_unreg_xsk_pool(priv, qid);
 err_xsk_pool_dma_mapped:
 	clear_bit(qid, priv->xsk_pools);
 	xsk_pool_dma_unmap(pool,
@@ -1714,24 +1723,28 @@ static int gve_xsk_pool_disable(struct net_device *dev,
 	struct napi_struct *napi_rx;
 	struct napi_struct *napi_tx;
 	struct xsk_buff_pool *pool;
-	int err = 0;
 	int tx_qid;
+	int err;
 
-	if (qid >= priv->rx_cfg.num_queues) {
-		err = -EINVAL;
-		goto unmap_and_return;
-	}
+	if (qid >= priv->rx_cfg.num_queues)
+		return -EINVAL;
 
 	clear_bit(qid, priv->xsk_pools);
 
+	pool = xsk_get_pool_from_qid(dev, qid);
+	if (pool)
+		xsk_pool_dma_unmap(pool,
+				   DMA_ATTR_SKIP_CPU_SYNC |
+				   DMA_ATTR_WEAK_ORDERING);
+
 	if (!netif_running(dev) || !priv->tx_cfg.num_xdp_queues)
-		goto unmap_and_return;
+		return 0;
 
 	/* Stop and start RDA queues to repost buffers. */
 	if (!gve_is_qpl(priv) && priv->xdp_prog) {
 		err = gve_configure_rings_xdp(priv, priv->rx_cfg.num_queues);
 		if (err)
-			goto unmap_and_return;
+			return err;
 	}
 
 	napi_rx = &priv->ntfy_blocks[priv->rx[qid].ntfy_id].napi;
@@ -1754,14 +1767,7 @@ static int gve_xsk_pool_disable(struct net_device *dev,
 			napi_schedule(napi_tx);
 	}
 
-unmap_and_return:
-	pool = xsk_get_pool_from_qid(dev, qid);
-	if (pool)
-		xsk_pool_dma_unmap(pool,
-				   DMA_ATTR_SKIP_CPU_SYNC |
-				   DMA_ATTR_WEAK_ORDERING);
-
-	return err;
+	return 0;
 }
 
 static int gve_xsk_wakeup(struct net_device *dev, u32 queue_id, u32 flags)
@@ -1769,7 +1775,7 @@ static int gve_xsk_wakeup(struct net_device *dev, u32 queue_id, u32 flags)
 	struct gve_priv *priv = netdev_priv(dev);
 	struct napi_struct *napi;
 
-	if (!gve_get_napi_enabled(priv->adapter))
+	if (!gve_get_napi_enabled(priv))
 		return -ENETDOWN;
 
 	if (queue_id >= priv->rx_cfg.num_queues || !priv->xdp_prog)
@@ -1805,9 +1811,9 @@ static int gve_verify_xdp_configuration(struct net_device *dev,
 	}
 
 	if (priv->rx_cfg.packet_buffer_size != SZ_2K) {
-		netdev_warn(dev,
-			    "XDP is not supported for Rx buf len %d. Set Rx buf len to %d before using XDP.\n",
-			    priv->rx_cfg.packet_buffer_size, SZ_2K);
+		NL_SET_ERR_MSG_FMT_MOD(extack,
+				       "XDP is not supported for Rx buf len %d, only %d supported.",
+				       priv->rx_cfg.packet_buffer_size, SZ_2K);
 		return -EOPNOTSUPP;
 	}
 
@@ -1858,16 +1864,13 @@ static int gve_xdp(struct net_device *dev, struct netdev_bpf *xdp)
 
 int gve_init_rss_config(struct gve_priv *priv, u16 num_queues)
 {
-	const struct gve_ctrl_ops *ops = priv->adapter->ctrl_ops;
+	const struct gve_ctrl_ops *ops = priv->ctrl_ops;
 	struct gve_rss_config *rss_config = &priv->rss_config;
 	struct ethtool_rxfh_param rxfh = {0};
 	u16 i;
 
 	if (!priv->cache_rss_config)
 		return 0;
-
-	if (!ops->configure_rss)
-		return -ENOENT;
 
 	for (i = 0; i < priv->rss_lut_size; i++)
 		rss_config->hash_lut[i] =
@@ -1877,22 +1880,17 @@ int gve_init_rss_config(struct gve_priv *priv, u16 num_queues)
 
 	rxfh.hfunc = ETH_RSS_HASH_TOP;
 
-	return ops->configure_rss(priv->adapter, &rxfh);
+	return ops->configure_rss(priv, &rxfh);
 }
 
 int gve_flow_rules_reset(struct gve_priv *priv)
 {
-	const struct gve_ctrl_ops *ops = priv->adapter->ctrl_ops;
-	int err;
+	const struct gve_ctrl_ops *ops = priv->ctrl_ops;
 
-	if (!priv->max_flow_rules || !ops->reset_flow_rules)
+	if (!priv->max_flow_rules)
 		return 0;
 
-	err = ops->reset_flow_rules(priv->adapter);
-	if (!err && priv->flow_rules_bitmap)
-		bitmap_zero(priv->flow_rules_bitmap, priv->max_flow_rules);
-
-	return err;
+	return ops->reset_flow_rules(priv);
 }
 
 int gve_adjust_config(struct gve_priv *priv,
@@ -1923,9 +1921,7 @@ int gve_adjust_config(struct gve_priv *priv,
 	if (err) {
 		netif_err(priv, drv, priv->dev,
 			  "Adjust config failed to start new queues, !!! DISABLING ALL QUEUES !!!\n");
-		/* No need to free on error: ownership of resources is lost after
-		 * calling gve_queues_start.
-		 */
+		gve_queues_mem_remove(priv);
 		gve_turndown(priv);
 		return err;
 	}
@@ -1973,7 +1969,7 @@ static void gve_turndown(struct gve_priv *priv)
 	if (netif_carrier_ok(priv->dev))
 		netif_carrier_off(priv->dev);
 
-	if (!gve_get_napi_enabled(priv->adapter))
+	if (!gve_get_napi_enabled(priv))
 		return;
 
 	/* Disable napi to prevent more work from coming in */
@@ -2007,7 +2003,7 @@ static void gve_turndown(struct gve_priv *priv)
 
 	xdp_features_clear_redirect_target_locked(priv->dev);
 
-	gve_clear_napi_enabled(priv->adapter);
+	gve_clear_napi_enabled(priv);
 	gve_clear_report_stats(priv);
 
 	/* Make sure that all traffic is finished processing. */
@@ -2079,7 +2075,7 @@ static void gve_turnup(struct gve_priv *priv)
 	if (priv->tx_cfg.num_xdp_queues && gve_supports_xdp_xmit(priv))
 		xdp_features_set_redirect_target_locked(priv->dev, false);
 
-	gve_set_napi_enabled(priv->adapter);
+	gve_set_napi_enabled(priv);
 }
 
 static struct gve_notify_block *gve_get_tx_notify_block(struct gve_priv *priv,
@@ -2153,22 +2149,16 @@ int gve_set_rx_buf_len_config(struct gve_priv *priv, u32 rx_buf_len,
 	if (rx_buf_len == old_rx_buf_len)
 		return 0;
 
-	if (!gve_is_dqo(priv)) {
+	/* device options may not always contain support for 4K buffers */
+	if (!gve_is_dqo(priv) || priv->max_rx_buffer_size < SZ_4K) {
 		NL_SET_ERR_MSG_MOD(extack,
-				   "Modifying Rx buf len is only supported with DQO format");
+				   "Modifying Rx buf len is not supported");
 		return -EOPNOTSUPP;
 	}
 
 	if (priv->xdp_prog && rx_buf_len != SZ_2K) {
 		NL_SET_ERR_MSG_MOD(extack,
 				   "Rx buf len can only be 2048 when XDP is on");
-		return -EINVAL;
-	}
-
-	if (rx_buf_len > priv->max_rx_buffer_size) {
-		NL_SET_ERR_MSG_FMT_MOD(extack,
-				       "Rx buf len exceeds the max supported value of %u",
-				       priv->max_rx_buffer_size);
 		return -EINVAL;
 	}
 
@@ -2236,8 +2226,11 @@ static int gve_set_features(struct net_device *netdev,
 	}
 	if ((netdev->features & NETIF_F_NTUPLE) && !(features & NETIF_F_NTUPLE)) {
 		err = gve_flow_rules_reset(priv);
-		if (err)
+		if (err) {
+			if (err == -ETIME)
+				gve_schedule_reset(priv);
 			goto revert_features;
+		}
 	}
 
 	return 0;
@@ -2261,7 +2254,6 @@ static int gve_set_ts_config(struct net_device *dev,
 			     struct netlink_ext_ack *extack)
 {
 	struct gve_priv *priv = netdev_priv(dev);
-	int err;
 
 	if (kernel_config->tx_type != HWTSTAMP_TX_OFF) {
 		NL_SET_ERR_MSG_MOD(extack, "TX timestamping is not supported");
@@ -2276,17 +2268,7 @@ static int gve_set_ts_config(struct net_device *dev,
 			return -EOPNOTSUPP;
 		}
 
-		err = gve_ptp_start_periodic(priv);
-		if (err) {
-			NL_SET_ERR_MSG_MOD(extack,
-					   "Failed to start periodic clock readings");
-			kernel_config->rx_filter = HWTSTAMP_FILTER_NONE;
-			return err;
-		}
-
 		kernel_config->rx_filter = HWTSTAMP_FILTER_ALL;
-	} else {
-		gve_ptp_stop_periodic(priv);
 	}
 
 	priv->ts_config.rx_filter = kernel_config->rx_filter;
@@ -2313,11 +2295,11 @@ static void gve_handle_status(struct gve_priv *priv, u32 status)
 {
 	if (GVE_DEVICE_STATUS_RESET_MASK & status) {
 		dev_info(&priv->pdev->dev, "Device requested reset.\n");
-		gve_set_do_reset(priv->adapter);
+		gve_set_do_reset(priv);
 	}
 	if (GVE_DEVICE_STATUS_REPORT_STATS_MASK & status) {
 		priv->stats_report_trigger_cnt++;
-		gve_set_do_report_stats(priv->adapter);
+		gve_set_do_report_stats(priv);
 	}
 }
 
@@ -2327,13 +2309,14 @@ static void gve_handle_reset(struct gve_priv *priv)
 	 * resets that need to happen, and we don't want to reset until
 	 * probe is done.
 	 */
-	if (gve_get_probe_in_progress(priv->adapter))
+	if (gve_get_probe_in_progress(priv))
 		return;
 
-	if (gve_get_do_reset(priv->adapter)) {
+	if (gve_get_do_reset(priv)) {
 		rtnl_lock();
 		netdev_lock(priv->dev);
-		WARN(gve_reset(priv), "Failed to reset");
+		if (gve_get_do_reset(priv))
+			gve_reset(priv, false);
 		netdev_unlock(priv->dev);
 		rtnl_unlock();
 	}
@@ -2349,6 +2332,7 @@ void gve_handle_report_stats(struct gve_priv *priv)
 	if (!gve_get_report_stats(priv))
 		return;
 
+	spin_lock_bh(&priv->stats_lock);
 	be64_add_cpu(&priv->stats_report->written_count, 1);
 	/* tx stats */
 	if (priv->tx) {
@@ -2413,6 +2397,7 @@ void gve_handle_report_stats(struct gve_priv *priv)
 			};
 		}
 	}
+	spin_unlock_bh(&priv->stats_lock);
 }
 
 /* Handle NIC status register changes, reset requests and report stats */
@@ -2420,24 +2405,23 @@ static void gve_service_task(struct work_struct *work)
 {
 	struct gve_priv *priv = container_of(work, struct gve_priv,
 					     service_task);
-	const struct gve_ctrl_ops *ops = priv->adapter->ctrl_ops;
+	const struct gve_ctrl_ops *ops = priv->ctrl_ops;
+	u32 status = ioread32be(&priv->reg_bar0->device_status);
 
-	if (!priv->adapter->mailbox_mode)
-		gve_handle_status(priv,
-				  ioread32be(&priv->reg_bar0->device_status));
+	gve_handle_status(priv, status);
 
 	gve_handle_reset(priv);
-	if (ops->report_link_status && gve_get_device_rings_ok(priv->adapter)) {
-		ops->report_link_status(priv->adapter);
-		gve_handle_link_status(priv);
-	}
+
+	/* Serialize with the synchronous link status updates, which all run
+	 * under the netdev instance lock.
+	 */
+	netdev_lock(priv->dev);
+	ops->report_link_status(priv);
+	gve_handle_link_status(priv);
+	netdev_unlock(priv->dev);
 }
 
-static const struct xdp_metadata_ops gve_xdp_metadata_ops = {
-	.xmo_rx_timestamp	= gve_xdp_rx_timestamp,
-};
-
-static void gve_set_xdp_features(struct gve_priv *priv)
+static void gve_set_netdev_xdp_features(struct gve_priv *priv)
 {
 	xdp_features_t xdp_features;
 
@@ -2454,36 +2438,16 @@ static void gve_set_xdp_features(struct gve_priv *priv)
 	}
 
 	xdp_set_features_flag_locked(priv->dev, xdp_features);
-
-	if (!gve_is_gqi(priv))
-		priv->dev->xdp_metadata_ops = &gve_xdp_metadata_ops;
 }
 
-static int gve_adminq_get_device_properties(struct gve_adapter *adapter)
+static const struct xdp_metadata_ops gve_xdp_metadata_ops = {
+	.xmo_rx_timestamp	= gve_xdp_rx_timestamp,
+};
+
+static void gve_set_desc_cnt(struct gve_priv *priv)
 {
-	int err;
+	struct gve_device_info *device_info = &priv->device_info;
 
-	err = gve_adminq_verify_driver_compatibility(adapter);
-	if (err) {
-		dev_err(&adapter->pdev->dev,
-			"Could not verify driver compatibility: err=%d\n", err);
-		return err;
-	}
-
-	/* Get the initial information we need from the device */
-	err = gve_adminq_describe_device(adapter);
-	if (err) {
-		dev_err(&adapter->pdev->dev,
-			"Could not get device information: err=%d\n", err);
-		return err;
-	}
-
-	return 0;
-}
-
-static void gve_set_default_desc_cnt(struct gve_priv *priv,
-				     const struct gve_device_info *device_info)
-{
 	priv->tx_desc_cnt = device_info->default_tx_ring_size;
 	priv->rx_desc_cnt = device_info->default_rx_ring_size;
 	priv->max_tx_desc_cnt = device_info->max_tx_ring_size;
@@ -2492,265 +2456,245 @@ static void gve_set_default_desc_cnt(struct gve_priv *priv,
 	priv->min_rx_desc_cnt = device_info->min_rx_ring_size;
 }
 
-static void gve_set_default_rss_sizes(struct gve_priv *priv,
-				      const struct gve_device_info *device_info)
+static void gve_set_queue_properties(struct gve_priv *priv)
 {
-	/* Get/set RSS configuration not supported for GQ. */
-	if (gve_is_gqi(priv))
-		return;
+	struct gve_device_info *device_info = &priv->device_info;
 
-	priv->rss_key_size = device_info->rss_key_size;
-	priv->rss_lut_size = device_info->rss_lut_size;
-	priv->cache_rss_config = false;
-
-	if (!priv->rss_key_size || !priv->rss_lut_size) {
-	 	priv->cache_rss_config = true;
-		priv->rss_key_size = GVE_RSS_KEY_SIZE;
-		priv->rss_lut_size = GVE_RSS_INDIR_SIZE;
-	}
-
-
-	//TODO: mbx for RSS?
+	gve_set_desc_cnt(priv);
+	priv->max_registered_pages = device_info->max_registered_pages;
+	priv->tx_pages_per_qpl = device_info->tx_pages_per_qpl;
 }
 
-static void gve_set_buf_sizes(struct gve_priv *priv,
-			      struct gve_device_info *device_info)
+static int gve_set_mtu(struct gve_priv *priv)
 {
-	priv->max_rx_buffer_size = device_info->max_rx_buffer_size;
+	struct gve_device_info *device_info = &priv->device_info;
+	u16 mtu;
+
+	mtu = device_info->max_mtu;
+	if (mtu < ETH_MIN_MTU) {
+		dev_err(&priv->pdev->dev, "MTU %d below minimum MTU\n", mtu);
+		return -EINVAL;
+	}
+	priv->dev->max_mtu = mtu;
+	priv->dev->mtu = mtu;
+
+	return 0;
+}
+
+static void gve_set_mac(struct gve_priv *priv)
+{
+	struct gve_device_info *device_info = &priv->device_info;
+	u8 *mac;
+
+	mac = device_info->mac;
+	eth_hw_addr_set(priv->dev, mac);
+	dev_info(&priv->pdev->dev, "MAC addr: %pM\n", mac);
+}
+
+static void gve_set_buf_sizes(struct gve_priv *priv)
+{
+	struct gve_device_info *device_info = &priv->device_info;
+
+	if (device_info->max_rx_buffer_size)
+		priv->max_rx_buffer_size = device_info->max_rx_buffer_size;
 
 	if (gve_is_dqo(priv) &&
-	    device_info->max_rx_buffer_size > GVE_DEFAULT_RX_BUFFER_SIZE)
-		priv->rx_cfg.packet_buffer_size =
-					device_info->max_rx_buffer_size;
+	    priv->max_rx_buffer_size > GVE_DEFAULT_RX_BUFFER_SIZE)
+		priv->rx_cfg.packet_buffer_size = priv->max_rx_buffer_size;
 
-	priv->header_buf_size = device_info->header_buf_size;
+	if (device_info->header_buf_size)
+		priv->header_buf_size = device_info->header_buf_size;
 }
-
-static void gve_set_default_buf_sizes(struct gve_priv *priv)
-{
-	priv->rx_cfg.packet_buffer_size = GVE_DEFAULT_RX_BUFFER_SIZE;
-	priv->max_rx_buffer_size = GVE_DEFAULT_RX_BUFFER_SIZE;
-};
 
 static int gve_setup_device(struct gve_priv *priv)
 {
 	int err;
 
-	gve_set_xdp_features(priv);
+	priv->num_registered_pages = 0;
+
+	gve_set_netdev_xdp_features(priv);
+	if (!gve_is_gqi(priv))
+		priv->dev->xdp_metadata_ops = &gve_xdp_metadata_ops;
+
 	err = gve_alloc_control_plane_resources(priv);
 	if (err)
 		return err;
 
 	err = gve_setup_control_plane_resources(priv);
 	if (err)
-		goto err_free_resources;
+		return err;
 
 	err = gve_setup_notify_blocks(priv);
 	if (err)
-		goto err_teardown_resources;
+		return err;
 	return 0;
-
-err_teardown_resources:
-	gve_teardown_control_plane_resources(priv);
-err_free_resources:
-	gve_free_control_plane_resources(priv);
-	return err;
 }
+
+static const struct gve_ctrl_ops gve_adminq_ops = {
+	.map_db_bar		= gve_adminq_map_db_bar,
+	.unmap_db_bar		= gve_adminq_unmap_db_bar,
+	.set_num_queues		= gve_adminq_set_num_queues,
+	.set_num_ntfy_blks	= gve_adminq_set_num_ntfy_blks,
+	.get_ptype_map		= gve_adminq_get_ptype_map_dqo,
+	.reset_flow_rules	= gve_adminq_reset_flow_rules,
+	.setup_stats_report	= gve_adminq_report_stats,
+	.configure_rss		= gve_adminq_configure_rss,
+	.request_db_info	= gve_adminq_request_db_info,
+	.release_db_resources	= gve_adminq_release_db_resources,
+	.setup_mgmt_irq		= gve_adminq_setup_mgmt_irq,
+	.teardown_mgmt_irq	= gve_adminq_teardown_mgmt_irq,
+	.create_queues		= gve_adminq_create_queues,
+	.destroy_queues		= gve_adminq_destroy_queues,
+	.report_link_status	= gve_adminq_report_link_status,
+	.report_link_speed	= gve_adminq_report_link_speed,
+};
 
 static int gve_init_priv(struct gve_priv *priv)
 {
-	struct gve_adapter *adapter = priv->adapter;
+	struct gve_device_info *device_info = &priv->device_info;
 	int err;
-	u8 *mac;
-	u16 mtu;
-	u8 __maybe_unused hardcode_mac[ETH_ALEN] = { 0x42, 0x01, 0x0a,
-						     0x88, 0x00, 0x10 };
 
-	/* set queue format after device negotiation */
-	priv->queue_format = adapter->device_info->queue_format;
-	if (priv->queue_format == GVE_QUEUE_FORMAT_UNSPECIFIED) {
+	priv->queue_format = priv->device_info.queue_format;
+
+	err = priv->ctrl_ops->set_num_ntfy_blks(priv);
+	if (err) {
 		dev_err(&priv->pdev->dev,
-			"%s: queue_format is unset after negotiation!\n",
-			__func__);
-		err = -EINVAL;
-		goto err;
+			"Could not setup notify blocks: err=%d\n", err);
+		return err;
 	}
 
-	if (adapter->ctrl_ops->set_num_ntfy_blks) {
-		err = adapter->ctrl_ops->set_num_ntfy_blks(adapter);
-		if (err) {
-			dev_err(&priv->pdev->dev,
-				"Could not setup notify blocks: err=%d\n", err);
-			goto err;
-		}
-	}
+	priv->ctrl_ops->set_num_queues(priv);
+	dev_info(&priv->pdev->dev, "TX queues %d, RX queues %d\n",
+		 priv->tx_cfg.num_queues, priv->rx_cfg.num_queues);
+	dev_info(&priv->pdev->dev, "Max TX queues %d, Max RX queues %d\n",
+		 priv->tx_cfg.max_queues, priv->rx_cfg.max_queues);
 
-	if (adapter->ctrl_ops->set_num_queues) {
-		adapter->ctrl_ops->set_num_queues(adapter);
-		dev_info(&priv->pdev->dev, "TX queues %d, RX queues %d\n",
-			 priv->tx_cfg.num_queues, priv->rx_cfg.num_queues);
-		dev_info(&priv->pdev->dev, "Max TX queues %d, Max RX queues %d\n",
-			 priv->tx_cfg.max_queues, priv->rx_cfg.max_queues);
-	}
+	if (gve_is_dqo(priv)) {
+		/* DQO supports HW-GRO and UDP_GSO */
+		u64 additional_features = NETIF_F_GRO_HW | NETIF_F_GSO_UDP_L4;
 
-	if (!gve_is_gqi(priv)) {
+		priv->dev->hw_features |= additional_features;
+		priv->dev->features |= additional_features;
+
 		priv->tx_coalesce_usecs = GVE_TX_IRQ_RATELIMIT_US_DQO;
 		priv->rx_coalesce_usecs = GVE_RX_IRQ_RATELIMIT_US_DQO;
-		priv->dev->hw_features |= NETIF_F_GSO_UDP_L4;
-		priv->dev->features |= NETIF_F_GSO_UDP_L4;
-
-		if (adapter->device_info->gro_hw_supported) {
-			priv->dev->hw_features |= NETIF_F_GRO_HW;
-			if (adapter->device_info->gro_hw_default_enable)
-				priv->dev->features |= NETIF_F_GRO_HW;
-		}
 
 		/* Big TCP is only supported on DQO */
 		netif_set_tso_max_size(priv->dev, GVE_DQO_TX_MAX);
 	}
 
-	priv->max_flow_rules = adapter->device_info->max_flow_rules;
+	if (gve_set_mtu(priv))
+		return -EINVAL;
+
+	priv->num_event_counters = device_info->num_event_counters;
+
+	gve_set_mac(priv);
+
+	gve_set_queue_properties(priv);
+	priv->modify_ring_size_enabled = device_info->modify_ring_size_enabled;
+
+	gve_set_buf_sizes(priv);
+
+	priv->max_flow_rules = device_info->max_flow_rules;
 	if (priv->max_flow_rules)
 		priv->dev->hw_features |= NETIF_F_NTUPLE;
 
-	mtu = adapter->device_info->max_mtu;
-	if (mtu < ETH_MIN_MTU) {
-		dev_err(&priv->pdev->dev, "MTU %d below minimum MTU\n", mtu);
-		err = -EINVAL;
-		goto err;
-	}
-	priv->dev->max_mtu = mtu;
-	priv->dev->mtu = priv->dev->max_mtu;
-
-	mac = adapter->device_info->mac;
-	// mac = hardcode_mac;
-	eth_hw_addr_set(priv->dev, mac);
-	dev_info(&priv->pdev->dev, "MAC addr: %pM\n", mac);
-
-	/* set default descriptor counts */
-	priv->modify_ring_size_enabled =
-		adapter->device_info->modify_ring_size_enabled;
-	gve_set_default_desc_cnt(priv, adapter->device_info);
-
-	gve_set_default_rss_sizes(priv, adapter->device_info);
-
-	gve_set_default_buf_sizes(priv);
-
-	gve_set_buf_sizes(priv, adapter->device_info);
-
-	priv->num_event_counters = adapter->device_info->num_event_counters;
+	priv->rss_key_size = device_info->rss_key_size;
+	priv->rss_lut_size = device_info->rss_lut_size;
+	priv->cache_rss_config = device_info->cache_rss_config;
 
 	priv->numa_node = dev_to_node(&priv->pdev->dev);
 	priv->tx_cfg.num_xdp_queues = 0;
 	priv->rx_copybreak = GVE_DEFAULT_RX_COPYBREAK;
 	priv->ts_config.tx_type = HWTSTAMP_TX_OFF;
 	priv->ts_config.rx_filter = HWTSTAMP_FILTER_NONE;
-
-	priv->nic_timestamp_supported = adapter->device_info->nic_timestamp_supported;
-	priv->clk_read_type = adapter->device_info->clk_read_type;
-	priv->dev_clk_ns_l = adapter->dev_clk_ns_l;
-	priv->dev_clk_ns_h = adapter->dev_clk_ns_h;
-	priv->dev_art_ns_l = adapter->dev_art_ns_l;
-	priv->dev_art_ns_h = adapter->dev_art_ns_h;
-	priv->dev_clk_cmd_sync = adapter->dev_clk_cmd_sync;
-
-	err = gve_setup_device(priv);
-	if (err) {
-		dev_err(&priv->pdev->dev,
-			"Could not setup device: err=%d\n", err);
-		return err;
-	}
+	priv->nic_timestamp_supported = device_info->nic_timestamp_supported;
 	return 0;
-
-err:
-	return err;
 }
 
-static int gve_recover(struct gve_priv *priv, bool was_up)
+static int gve_recover(struct gve_priv *priv, bool setup_queues)
 {
-	struct gve_adapter *adapter = priv->adapter;
 	int err;
 
-	if (adapter->ctrl_ops->init_ctrl_plane) {
-		err = adapter->ctrl_ops->init_ctrl_plane(adapter);
-		if (err) {
-			dev_err(&priv->pdev->dev,
-				"Failed to alloc ctrl queue: err=%d\n", err);
-			err = -ENOMEM;
-			goto err;
-		}
-	} else {
-		err = -ENOMEM;
-		goto err;
+	err = gve_adminq_init(priv);
+	if (err) {
+		dev_err(&priv->pdev->dev,
+			"Failed to alloc admin queue: err=%d\n", err);
+		goto teardown_device;
 	}
 
-	/* Call get_device_properties to allow device to reset (b/474647114). */
-	if (adapter->ctrl_ops->get_device_properties) {
-		adapter->device_info->queue_format = GVE_QUEUE_FORMAT_UNSPECIFIED;
-		err = adapter->ctrl_ops->get_device_properties(adapter);
-		if (err) {
-			dev_err(&adapter->pdev->dev,
-				"Failed to get device properties\n");
-			goto free_ctrl_plane;
-		}
+	err = gve_adminq_verify_driver_compatibility(priv);
+	if (err) {
+		dev_err(&priv->pdev->dev,
+			"Could not verify driver compatibility: err=%d\n", err);
+		goto teardown_device;
 	}
 
 	err = gve_setup_device(priv);
 	if (err)
-		goto free_ctrl_plane;
-	if (was_up) {
+		goto teardown_device;
+
+	if (setup_queues) {
+		/* On failure, hold on to the control plane to give a
+		 * chance for the queues to be brought up later.
+		 */
 		err = gve_open(priv->dev);
-		if (err)
-			goto free_ctrl_plane;
+		if (err) {
+			dev_err(&priv->pdev->dev,
+				"Failed to start queues: err=%d, !!! DISABLING ALL QUEUES !!!\n",
+				err);
+			return err;
+		}
 	}
+
+	/* undo any detach from an earlier failure */
+	netif_device_attach(priv->dev);
+
 	return 0;
 
-free_ctrl_plane:
-	if (adapter->ctrl_ops->free_ctrl_plane)
-		adapter->ctrl_ops->free_ctrl_plane(adapter);
-err:
-	dev_err(&priv->pdev->dev, "Recover failed! !!! DISABLING ALL QUEUES !!!\n");
-	gve_turndown(priv);
+teardown_device:
+	dev_err(&priv->pdev->dev, "Recover failed: err=%d, detaching device\n",
+		err);
+	netif_device_detach(priv->dev);
+	gve_teardown_device(priv);
 	return err;
 }
 
-int gve_reset(struct gve_priv *priv)
+int gve_reset(struct gve_priv *priv, bool skip_queue_setup)
 {
-	const struct gve_ctrl_ops *ops = priv->adapter->ctrl_ops;
 	bool was_up = netif_running(priv->dev);
 	int err;
 
-	if (gve_get_reset_in_progress(priv->adapter))
+	if (gve_get_reset_in_progress(priv))
 		return 0;
 
 	dev_info(&priv->pdev->dev, "Performing reset\n");
-	gve_clear_do_reset(priv->adapter);
-	gve_set_reset_in_progress(priv->adapter);
+	gve_clear_do_reset(priv);
+	gve_set_reset_in_progress(priv);
 
-	gve_teardown_notify_blocks(priv);
-	gve_teardown_control_plane_resources(priv);
-
-	if (was_up)
-		gve_queues_stop(priv);
-	if (ops->destroy_queues)
-		ops->destroy_queues(priv->adapter);
-
-	/* Reset the device by releasing the AQ.
-	 * Rings and other resources within the NIC are implicitly destroyed.
-	 */
-	ops->free_ctrl_plane(priv->adapter);
-
-	gve_queues_mem_remove(priv);
-	gve_free_control_plane_resources(priv);
-
-	err = gve_recover(priv, was_up);
-	if (err) {
-		gve_clear_device_rings_ok(priv->adapter);
-		dev_info(&priv->pdev->dev,
-			 "Failed to recover in reset: %d\n", err);
+	if (was_up) {
+		gve_turndown(priv);
+		if (gve_get_device_rings_ok(priv)) {
+			gve_clear_device_rings_ok(priv);
+			gve_destroy_rings(priv);
+			gve_unregister_qpls(priv);
+		}
 	}
 
-	gve_clear_reset_in_progress(priv->adapter);
+	disable_work(&priv->service_task);
+	gve_reset_device(priv);
+	gve_queues_stop(priv);
+	gve_queues_mem_remove(priv);
+	gve_teardown_notify_blocks(priv);
+	gve_free_control_plane_resources(priv);
+
+	enable_work(&priv->service_task);
+	err = gve_recover(priv, was_up && !skip_queue_setup);
+	if (err)
+		dev_info(&priv->pdev->dev,
+			 "Failed to recover in reset: %d\n", err);
+
+	gve_clear_reset_in_progress(priv);
 	priv->reset_cnt++;
 	priv->interface_up_cnt = 0;
 	priv->interface_down_cnt = 0;
@@ -2809,8 +2753,20 @@ static int gve_rx_queue_stop(struct net_device *dev, void *per_q_mem, int idx)
 	gve_turnup_and_check_status(priv);
 
 	gve_per_q_mem = (struct gve_rx_ring *)per_q_mem;
+	spin_lock_bh(&priv->stats_lock);
+	priv->base_net_stats.rx_packets += priv->rx[idx].rpackets;
+	priv->base_net_stats.rx_bytes += priv->rx[idx].rbytes;
+	priv->base_ring_err_stats.rx_alloc_fails +=
+		priv->rx[idx].rx_skb_alloc_fail +
+		priv->rx[idx].rx_buf_alloc_fail;
 	*gve_per_q_mem = priv->rx[idx];
 	memset(&priv->rx[idx], 0, sizeof(priv->rx[idx]));
+	spin_unlock_bh(&priv->stats_lock);
+
+	gve_per_q_mem->rpackets = 0;
+	gve_per_q_mem->rbytes = 0;
+	gve_per_q_mem->rx_skb_alloc_fail = 0;
+	gve_per_q_mem->rx_buf_alloc_fail = 0;
 	return 0;
 }
 
@@ -2864,7 +2820,9 @@ static int gve_rx_queue_start(struct net_device *dev,
 		return -EAGAIN;
 
 	gve_per_q_mem = (struct gve_rx_ring *)per_q_mem;
+	spin_lock_bh(&priv->stats_lock);
 	priv->rx[idx] = *gve_per_q_mem;
+	spin_unlock_bh(&priv->stats_lock);
 
 	/* Single-queue creation requires quiescence on all queues */
 	gve_turndown(priv);
@@ -2900,7 +2858,9 @@ abort:
 	 * which needs the rtnl lock, will not run till this func returns and
 	 * its caller gives up the lock.
 	 */
+	spin_lock_bh(&priv->stats_lock);
 	memset(&priv->rx[idx], 0, sizeof(priv->rx[idx]));
+	spin_unlock_bh(&priv->stats_lock);
 	return err;
 }
 
@@ -2919,8 +2879,10 @@ static void gve_get_rx_queue_stats(struct net_device *dev, int idx,
 	struct gve_rx_ring *rx;
 	unsigned int start;
 
+	spin_lock_bh(&priv->stats_lock);
 	if (!priv->rx)
-		return;
+		goto unlock;
+
 	rx = &priv->rx[idx];
 
 	do {
@@ -2930,6 +2892,9 @@ static void gve_get_rx_queue_stats(struct net_device *dev, int idx,
 		rx_stats->alloc_fail = rx->rx_skb_alloc_fail +
 				       rx->rx_buf_alloc_fail;
 	} while (u64_stats_fetch_retry(&rx->statss, start));
+
+unlock:
+	spin_unlock_bh(&priv->stats_lock);
 }
 
 static void gve_get_tx_queue_stats(struct net_device *dev, int idx,
@@ -2939,8 +2904,10 @@ static void gve_get_tx_queue_stats(struct net_device *dev, int idx,
 	struct gve_tx_ring *tx;
 	unsigned int start;
 
+	spin_lock_bh(&priv->stats_lock);
 	if (!priv->tx)
-		return;
+		goto unlock;
+
 	tx = &priv->tx[idx];
 
 	do {
@@ -2948,18 +2915,39 @@ static void gve_get_tx_queue_stats(struct net_device *dev, int idx,
 		tx_stats->packets = tx->pkt_done;
 		tx_stats->bytes = tx->bytes_done;
 	} while (u64_stats_fetch_retry(&tx->statss, start));
+
+unlock:
+	spin_unlock_bh(&priv->stats_lock);
 }
 
 static void gve_get_base_stats(struct net_device *dev,
 			       struct netdev_queue_stats_rx *rx,
 			       struct netdev_queue_stats_tx *tx)
 {
-	rx->packets = 0;
-	rx->bytes = 0;
-	rx->alloc_fail = 0;
+	const struct gve_ring_err_stats *base_err_stats;
+	const struct rtnl_link_stats64 *base_stats;
+	struct gve_priv *priv;
 
-	tx->packets = 0;
-	tx->bytes = 0;
+	priv = netdev_priv(dev);
+	base_stats = &priv->base_net_stats;
+	base_err_stats = &priv->base_ring_err_stats;
+
+	spin_lock_bh(&priv->stats_lock);
+	rx->packets = base_stats->rx_packets;
+	rx->bytes = base_stats->rx_bytes;
+	rx->alloc_fail = base_err_stats->rx_alloc_fails;
+
+	tx->packets = base_stats->tx_packets;
+	tx->bytes = base_stats->tx_bytes;
+	/* XDP TX rings are not exposed as netdev queues, so report their live
+	 * counters here to keep the device totals consistent with
+	 * ndo_get_stats64.
+	 */
+	if (priv->tx)
+		gve_add_tx_ring_range_stats(priv, priv->tx_cfg.num_queues,
+					    gve_num_tx_queues(priv),
+					    &tx->packets, &tx->bytes);
+	spin_unlock_bh(&priv->stats_lock);
 }
 
 static const struct netdev_stat_ops gve_stat_ops = {
@@ -2968,109 +2956,11 @@ static const struct netdev_stat_ops gve_stat_ops = {
 	.get_base_stats		= gve_get_base_stats,
 };
 
-static bool gve_check_mailbox_mode(const struct pci_dev *pdev)
-{
-	if (pdev->device == PCI_DEV_ID_GVNIC_MBX) {
-		/* TODO: remove debug message */
-		dev_info(&pdev->dev, "Device in mailbox mode\n");
-		return true;
-	}
-
-	return false;
-}
-
-static const struct gve_ctrl_ops gve_mbx_ops = {
-	.init_ctrl_plane	= gve_initialize_mbx,
-	.free_ctrl_plane	= gve_free_mailbox,
-	.get_device_properties	= gve_mbx_negotiate_caps,
-	.map_db_bar		= gve_mbx_map_db_bar,
-	.unmap_db_bar		= gve_mbx_unmap_db_bar,
-	.set_num_queues		= gve_mbx_set_num_queues,
-	.set_num_ntfy_blks	= gve_mbx_set_ntfy_blks,
-	.get_max_queues		= gve_mbx_get_max_queues,
-	.report_link_speed	= gve_mbx_report_link_status,
-	.report_link_status	= gve_mbx_report_link_status,
-	.get_ptype_map		= gve_mbx_get_ptype_map,
-	.query_rss		= gve_mbx_query_rss,
-	.configure_rss		= gve_mbx_configure_rss,
-	.request_db_info	= gve_mbx_request_db_info,
-	.setup_mgmt_irq		= gve_mbx_setup_mgmt_irq,
-	.teardown_mgmt_irq	= gve_mbx_teardown_mgmt_irq,
-	.create_queues		= gve_mbx_create_queues,
-	.destroy_queues		= gve_mbx_disable_queues,
-	.write_q_doorbell	= gve_mbx_write_q_doorbell,
-	.write_irq_doorbell_dqo	= gve_mbx_write_irq_doorbell_dqo,
-	.query_flow_rules	= gve_mbx_query_flow_rules,
-	.add_flow_rule		= gve_mbx_add_flow_rule,
-	.del_flow_rule		= gve_mbx_del_flow_rule,
-	.reset_flow_rules	= gve_mbx_reset_flow_rules,
-};
-
-static const struct gve_ctrl_ops gve_adminq_ops = {
-	.init_ctrl_plane	= gve_adminq_init,
-	.free_ctrl_plane	= gve_adminq_free,
-	.get_device_properties	= gve_adminq_get_device_properties,
-	.map_db_bar		= gve_adminq_map_db_bar,
-	.unmap_db_bar		= gve_adminq_unmap_db_bar,
-	.set_num_queues		= gve_adminq_set_num_queues,
-	.set_num_ntfy_blks	= gve_adminq_set_num_ntfy_blks,
-	.get_max_queues		= gve_adminq_get_max_queues,
-	.report_link_speed	= gve_adminq_report_link_speed,
-	.report_link_status	= gve_adminq_report_link_status,
-	.get_ptype_map		= gve_adminq_get_ptype_map_dqo,
-	.setup_stats_report	= gve_adminq_report_stats,
-	.query_rss		= gve_adminq_query_rss_config,
-	.configure_rss		= gve_adminq_configure_rss,
-	.request_db_info	= gve_adminq_request_db_info,
-	.free_db_resources	= gve_adminq_free_db_resources,
-	.setup_mgmt_irq		= gve_adminq_setup_mgmt_irq,
-	.teardown_mgmt_irq	= gve_adminq_teardown_mgmt_irq,
-	.create_queues		= gve_adminq_create_queues,
-	.destroy_queues		= gve_destroy_rings,
-	.write_q_doorbell	= gve_adminq_write_q_doorbell,
-	.write_irq_doorbell_dqo	= gve_adminq_write_irq_doorbell_dqo,
-	.query_flow_rules	= gve_adminq_query_flow_rules,
-	.add_flow_rule		= gve_adminq_add_flow_rule,
-	.del_flow_rule		= gve_adminq_del_flow_rule,
-	.reset_flow_rules	= gve_adminq_reset_flow_rules,
-};
-
-static void gve_free_adapter(struct gve_adapter *adapter) {
-	if (!adapter)
-		return;
-
-	if (adapter->device_info)
-		kfree(adapter->device_info);
-
-	kfree(adapter);
-}
-
-static struct gve_adapter *gve_alloc_adapter(void) {
-	struct gve_adapter *adapter;
-
-	adapter = kzalloc(sizeof(*adapter), GFP_KERNEL);
-	if (!adapter)
-		return NULL;
-
-	mutex_init(&adapter->adminq_lock);
-
-	adapter->device_info = kzalloc(sizeof(*adapter->device_info), GFP_KERNEL);
-	if (!adapter->device_info)
-		goto free_adapter;
-
-	return adapter;
-
-free_adapter:
-	kfree(adapter);
-	return NULL;
-}
-
 static int gve_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 {
-	int max_tx_queues = 0, max_rx_queues = 0;
+	int max_tx_queues, max_rx_queues;
 	struct net_device *dev;
-	struct gve_adminq_registers __iomem *reg_bar;
-	struct gve_adapter *adapter;
+	struct gve_registers __iomem *reg_bar;
 	struct gve_priv *priv;
 	int err;
 
@@ -3078,24 +2968,11 @@ static int gve_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (err)
 		return err;
 
-	adapter = gve_alloc_adapter();
-	if (!adapter) {
-		err = -ENOMEM;
-		goto abort_with_enabled;
-	}
-
-	adapter->mailbox_mode = gve_check_mailbox_mode(pdev);
-
 	err = pci_request_regions(pdev, gve_driver_name);
 	if (err)
-		goto abort_with_adapter;
-
-	err = pci_enable_ptm(pdev);
-	if (err)
-		pci_dbg(pdev, "PCIe PTM is not supported by PCIe bus/controller\n");
+		goto abort_with_enabled;
 
 	pci_set_master(pdev);
-	adapter->pdev = pdev;
 
 	err = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
 	if (err) {
@@ -3109,60 +2986,16 @@ static int gve_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 		err = -ENOMEM;
 		goto abort_with_pci_region;
 	}
-	adapter->reg_bar0 = reg_bar;
-
-	adapter->service_task_flags = 0x0;
-	adapter->state_flags = 0x0;
-
-	/* set control plane operations */
-	if (adapter->mailbox_mode)
-		adapter->ctrl_ops = &gve_mbx_ops;
-	else
-		adapter->ctrl_ops = &gve_adminq_ops;
-
-	/* Initialize the ctrl queue */
-	if (adapter->ctrl_ops->init_ctrl_plane) {
-		err = adapter->ctrl_ops->init_ctrl_plane(adapter);
-		if (err) {
-			dev_err(&pdev->dev,
-				"Failed to alloc ctrl queue: err=%d\n", err);
-			err = -ENOMEM;
-			goto abort_with_reg_bar;
-		}
-	} else {
-		err = -ENOMEM;
-		goto abort_with_reg_bar;
-	}
-
-
-	/* get device properties */
-	if (adapter->ctrl_ops->get_device_properties) {
-		adapter->device_info->queue_format = GVE_QUEUE_FORMAT_UNSPECIFIED;
-		err = adapter->ctrl_ops->get_device_properties(adapter);
-		if (err) {
-			dev_err(&adapter->pdev->dev,
-				"Failed to get device properties\n");
-			err = -EINVAL;
-			goto abort_with_free_ctrl_plane;
-		}
-	}
 
 	/* Get max queues to alloc etherdev */
-	if (adapter->ctrl_ops->get_max_queues) {
-		adapter->ctrl_ops->get_max_queues(adapter, &max_tx_queues,
-						  &max_rx_queues);
-		if (!max_tx_queues || !max_rx_queues) {
-			err = -EINVAL;
-			goto abort_with_free_ctrl_plane;
-		}
-	}
-
+	max_tx_queues = ioread32be(&reg_bar->max_tx_queues);
+	max_rx_queues = ioread32be(&reg_bar->max_rx_queues);
 	/* Alloc and setup the netdev and priv */
 	dev = alloc_etherdev_mqs(sizeof(*priv), max_tx_queues, max_rx_queues);
 	if (!dev) {
 		dev_err(&pdev->dev, "could not allocate netdev\n");
 		err = -ENOMEM;
-		goto abort_with_free_ctrl_plane;
+		goto abort_with_reg_bar;
 	}
 	SET_NETDEV_DEV(dev, &pdev->dev);
 	pci_set_drvdata(pdev, dev);
@@ -3190,40 +3023,45 @@ static int gve_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	netif_carrier_off(dev);
 
 	priv = netdev_priv(dev);
-	priv->adapter = adapter;
 	priv->dev = dev;
 	priv->pdev = pdev;
 	priv->msg_enable = DEFAULT_MSG_LEVEL;
-	priv->max_registered_pages = adapter->device_info->max_registered_pages;
-	priv->tx_pages_per_qpl = adapter->device_info->tx_pages_per_qpl;
 	priv->reg_bar0 = reg_bar;
+	priv->service_task_flags = 0x0;
+	priv->state_flags = 0x0;
+	priv->ethtool_flags = 0x0;
+	priv->rx_cfg.packet_buffer_size = GVE_DEFAULT_RX_BUFFER_SIZE;
+	priv->max_rx_buffer_size = GVE_DEFAULT_RX_BUFFER_SIZE;
 
-	adapter->priv = priv;
-	if (adapter->ctrl_ops->map_db_bar) {
-		err = adapter->ctrl_ops->map_db_bar(adapter);
-		if (err) {
-			err = -ENOMEM;
-			goto abort_with_netdev;
-		}
-	} else {
-		err = -ENOMEM;
+	err = gve_adminq_init(priv);
+	if (err) {
+		dev_err(&priv->pdev->dev,
+			"Failed to alloc admin queue: err=%d\n", err);
 		goto abort_with_netdev;
 	}
 
-	priv->ethtool_flags = 0x0;
+	priv->device_info.queue_format = GVE_QUEUE_FORMAT_UNSPECIFIED;
+	err = gve_adminq_get_device_properties(priv);
+	if (err)
+		goto abort_with_adminq;
 
-	gve_set_probe_in_progress(adapter);
+	/* Set adminq ctrl ops */
+	priv->ctrl_ops = &gve_adminq_ops;
+
+	err = priv->ctrl_ops->map_db_bar(priv);
+	if (err)
+		goto abort_with_adminq;
+
+	gve_set_probe_in_progress(priv);
 	priv->gve_wq = alloc_ordered_workqueue("gve", 0);
 	if (!priv->gve_wq) {
 		dev_err(&pdev->dev, "Could not allocate workqueue");
 		err = -ENOMEM;
 		goto abort_with_unmap_db_bar;
 	}
-
-
 	INIT_WORK(&priv->service_task, gve_service_task);
 	INIT_WORK(&priv->stats_report_task, gve_stats_report_task);
-
+	spin_lock_init(&priv->stats_lock);
 	priv->tx_cfg.max_queues = max_tx_queues;
 	priv->rx_cfg.max_queues = max_rx_queues;
 
@@ -3231,56 +3069,47 @@ static int gve_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (err)
 		goto abort_with_wq;
 
+	err = gve_setup_device(priv);
+	if (err) {
+		dev_err(&priv->pdev->dev,
+			"Could not setup device: err=%d\n", err);
+		goto abort_teardown_device;
+	}
+
 	if (!gve_is_gqi(priv) && !gve_is_qpl(priv))
 		dev->netmem_tx = NETMEM_TX_DMA;
 
-	if (priv->nic_timestamp_supported) {
-		err = gve_init_clock(priv);
-		if (err) {
-			dev_warn(&priv->pdev->dev, "Failed to init clock, continuing without PTP support");
-			err = 0;
-		}
-	}
-
 	err = register_netdev(dev);
 	if (err)
-		goto abort_with_gve_init;
+		goto abort_teardown_device;
 
 	dev_info(&pdev->dev, "GVE version %s\n", gve_version_str);
 	dev_info(&pdev->dev, "GVE queue format %d\n", (int)priv->queue_format);
-	gve_clear_probe_in_progress(adapter);
+	gve_clear_probe_in_progress(priv);
 	queue_work(priv->gve_wq, &priv->service_task);
 	return 0;
 
-abort_with_gve_init:
-	gve_teardown_clock(priv);
-	gve_uninit_priv(priv);
+abort_teardown_device:
+	disable_work_sync(&priv->service_task);
+	gve_teardown_device(priv);
 
 abort_with_wq:
 	destroy_workqueue(priv->gve_wq);
 
 abort_with_unmap_db_bar:
-	if (adapter->ctrl_ops->unmap_db_bar)
-		adapter->ctrl_ops->unmap_db_bar(adapter);
+	priv->ctrl_ops->unmap_db_bar(priv);
+
+abort_with_adminq:
+	gve_adminq_free(priv);
 
 abort_with_netdev:
-	dev_err(&adapter->pdev->dev, "Failed probe. Freeing netdev.");
 	free_netdev(dev);
-	pci_set_drvdata(pdev, NULL);
-
-abort_with_free_ctrl_plane:
-	if (adapter->ctrl_ops->free_ctrl_plane)
-		adapter->ctrl_ops->free_ctrl_plane(adapter);
 
 abort_with_reg_bar:
 	pci_iounmap(pdev, reg_bar);
 
 abort_with_pci_region:
 	pci_release_regions(pdev);
-
-abort_with_adapter:
-	gve_free_adapter(adapter);
-	adapter = NULL;
 
 abort_with_enabled:
 	pci_disable_device(pdev);
@@ -3290,29 +3119,15 @@ abort_with_enabled:
 static void gve_remove(struct pci_dev *pdev)
 {
 	struct net_device *netdev = pci_get_drvdata(pdev);
-	struct gve_adapter *adapter;
-	struct gve_priv *priv;
-	__be32 __iomem *db_bar;
-	void __iomem *reg_bar;
-
-	/* If probe fails, netdev is freed and PCI resources are released. */
-	if (!netdev)
-		return;
-
-	priv = netdev_priv(netdev);
-	adapter = priv->adapter;
-	db_bar = priv->db_adminq_bar2;
-	reg_bar = priv->reg_bar0;
+	struct gve_priv *priv = netdev_priv(netdev);
+	void __iomem *reg_bar = priv->reg_bar0;
 
 	unregister_netdev(netdev);
-	gve_teardown_clock(priv);
-	gve_uninit_priv(priv);
+	disable_work_sync(&priv->service_task);
+	gve_teardown_device(priv);
 	destroy_workqueue(priv->gve_wq);
-	gve_free_adapter(priv->adapter);
-	priv->adapter = NULL;
+	priv->ctrl_ops->unmap_db_bar(priv);
 	free_netdev(netdev);
-	if (!adapter->mailbox_mode)
-		pci_iounmap(pdev, db_bar);
 	pci_iounmap(pdev, reg_bar);
 	pci_release_regions(pdev);
 	pci_disable_device(pdev);
@@ -3321,23 +3136,19 @@ static void gve_remove(struct pci_dev *pdev)
 static void gve_shutdown(struct pci_dev *pdev)
 {
 	struct net_device *netdev = pci_get_drvdata(pdev);
-	struct gve_priv *priv;
-	bool was_up;
+	struct gve_priv *priv = netdev_priv(netdev);
+	bool was_up = netif_running(priv->dev);
 
-	/* If probe fails, netdev is freed. */
-	if (!netdev)
-		return;
-
-	priv = netdev_priv(netdev);
-	was_up = netif_running(priv->dev);
-
-	netif_device_detach(netdev);
+	disable_work_sync(&priv->service_task);
 
 	rtnl_lock();
 	netdev_lock(netdev);
 	if (was_up)
 		gve_close(priv->dev);
-	gve_uninit_priv(priv);
+
+	/* detach here because gve_close() might attach in recovery */
+	netif_device_detach(netdev);
+	gve_teardown_device(priv);
 	netdev_unlock(netdev);
 	rtnl_unlock();
 }
@@ -3346,22 +3157,17 @@ static int gve_suspend(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct net_device *netdev = pci_get_drvdata(pdev);
-	struct gve_priv *priv;
-	bool was_up;
+	struct gve_priv *priv = netdev_priv(netdev);
+	bool was_up = netif_running(priv->dev);
 
-	/* If probe fails, netdev is freed. */
-	if (!netdev)
-		return -ENODEV;
-
-	priv = netdev_priv(netdev);
-	was_up = netif_running(priv->dev);
+	disable_work_sync(&priv->service_task);
 
 	priv->suspend_cnt++;
 	rtnl_lock();
 	netdev_lock(netdev);
 	if (was_up)
 		gve_close(priv->dev);
-	gve_uninit_priv(priv);
+	gve_teardown_device(priv);
 	priv->up_before_suspend = was_up;
 	netdev_unlock(netdev);
 	rtnl_unlock();
@@ -3372,18 +3178,13 @@ static int gve_resume(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct net_device *netdev = pci_get_drvdata(pdev);
-	struct gve_priv *priv;
+	struct gve_priv *priv = netdev_priv(netdev);
 	int err;
-
-	/* If probe fails, netdev is freed. */
-	if (!netdev)
-		return -ENODEV;
-
-	priv = netdev_priv(netdev);
 
 	priv->resume_cnt++;
 	rtnl_lock();
 	netdev_lock(netdev);
+	enable_work(&priv->service_task);
 	err = gve_recover(priv, priv->up_before_suspend);
 	netdev_unlock(netdev);
 	rtnl_unlock();
@@ -3394,7 +3195,6 @@ static DEFINE_SIMPLE_DEV_PM_OPS(gve_pm_ops, gve_suspend, gve_resume);
 
 static const struct pci_device_id gve_id_table[] = {
 	{ PCI_DEVICE(PCI_VENDOR_ID_GOOGLE, PCI_DEV_ID_GVNIC) },
-	{ PCI_DEVICE(PCI_VENDOR_ID_GOOGLE, PCI_DEV_ID_GVNIC_MBX) },
 	{ }
 };
 

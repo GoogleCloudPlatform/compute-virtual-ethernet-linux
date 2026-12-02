@@ -10,7 +10,7 @@
 #ifndef LINUX_VERSION_CODE
 #include <linux/version.h>
 #else
-#define KERNEL_VERSION(a,b,c) ((((a) << 16) + (b) << 8) + (c))
+#define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
 #endif
 #ifndef UTS_RELEASE
 #include <generated/utsrelease.h>
@@ -36,13 +36,13 @@
 
 #ifndef UTS_UBUNTU_RELEASE_ABI
 #define UTS_UBUNTU_RELEASE_ABI 0
-#define UBUNTU_VERSION_CODE 0
-#elif !defined(CONFIG_VERSION_SIGNATURE)
-#undef UTS_UBUNTU_RELEASE_ABI
-#define UTS_UBUNTU_RELEASE_ABI 0
-#else
-#define UBUNTU_VERSION_CODE (((LINUX_VERSION_CODE & ~0xFF) << 8) + (UTS_UBUNTU_RELEASE_ABI))
 #endif /* UTS_UBUNTU_RELEASE_ABI */
+
+#ifdef CONFIG_VERSION_SIGNATURE
+#define UBUNTU_VERSION_CODE (((LINUX_VERSION_CODE & ~0xFF) << 8) + (UTS_UBUNTU_RELEASE_ABI))
+#else
+#define UBUNTU_VERSION_CODE 0
+#endif /* CONFIG_VERSION_SIGNATURE */
 
 #define UBUNTU_VERSION(a,b,c,d) ((KERNEL_VERSION(a,b,0) << 8) + (d))
 

@@ -48,23 +48,22 @@ static const char gve_gstrings_main_stats[][ETH_GSTRING_LEN] = {
 	"rx_packets", "rx_hsplit_pkt", "tx_packets", "rx_bytes",
 	"tx_bytes", "rx_dropped", "tx_dropped", "tx_timeouts",
 	"rx_skb_alloc_fail", "rx_buf_alloc_fail", "rx_desc_err_dropped_pkt",
-	"rx_hsplit_unsplit_pkt",
+	"rx_hsplit_unsplit_pkt", "rx_critical_low_bufs",
 	"interface_up_cnt", "interface_down_cnt", "reset_cnt",
 	"page_alloc_fail", "dma_mapping_error", "stats_report_trigger_cnt",
-	"rx_critical_low_bufs", "ptp_precise_xtstamps", "ptp_fallback_xtstamps",
 };
 
 static const char gve_gstrings_rx_stats[][ETH_GSTRING_LEN] = {
 	"rx_posted_desc[%u]", "rx_completed_desc[%u]", "rx_consumed_desc[%u]",
 	"rx_bytes[%u]", "rx_hsplit_bytes[%u]", "rx_cont_packet_cnt[%u]",
 	"rx_frag_flip_cnt[%u]", "rx_frag_copy_cnt[%u]", "rx_frag_alloc_cnt[%u]",
+	"rx_critical_low_bufs[%u]",
 	"rx_dropped_pkt[%u]", "rx_copybreak_pkt[%u]", "rx_copied_pkt[%u]",
 	"rx_queue_drop_cnt[%u]", "rx_no_buffers_posted[%u]",
 	"rx_drops_packet_over_mru[%u]", "rx_drops_invalid_checksum[%u]",
 	"rx_xdp_aborted[%u]", "rx_xdp_drop[%u]", "rx_xdp_pass[%u]",
 	"rx_xdp_tx[%u]", "rx_xdp_redirect[%u]",
 	"rx_xdp_tx_errors[%u]", "rx_xdp_redirect_errors[%u]", "rx_xdp_alloc_fails[%u]",
-	"rx_critical_low_bufs[%u]",
 };
 
 static const char gve_gstrings_tx_stats[][ETH_GSTRING_LEN] = {
@@ -227,17 +226,16 @@ gve_get_ethtool_stats(struct net_device *netdev,
 {
 	u64 tmp_rx_pkts, tmp_rx_hsplit_pkt, tmp_rx_bytes, tmp_rx_hsplit_bytes,
 		tmp_rx_skb_alloc_fail, tmp_rx_buf_alloc_fail,
-		tmp_rx_critical_low_bufs,
 		tmp_rx_desc_err_dropped_pkt, tmp_rx_hsplit_unsplit_pkt,
+		tmp_rx_critical_low_bufs,
 		tmp_tx_pkts, tmp_tx_bytes,
 		tmp_xdp_tx_errors, tmp_xdp_redirect_errors;
 	u64 rx_buf_alloc_fail, rx_desc_err_dropped_pkt, rx_hsplit_unsplit_pkt,
-		rx_pkts, rx_hsplit_pkt, rx_skb_alloc_fail, rx_bytes, tx_pkts, tx_bytes,
-		rx_critical_low_bufs, tx_dropped, xdp_tx_errors,
+		rx_critical_low_bufs, rx_pkts, rx_hsplit_pkt, rx_skb_alloc_fail,
+		rx_bytes, tx_pkts, tx_bytes, tx_dropped, xdp_tx_errors,
 		xdp_redirect_errors;
 	int rx_base_stats_idx, max_rx_stats_idx, max_tx_stats_idx;
 	int stats_idx, stats_region_len, nic_stats_len;
-	struct gve_adapter *adapter;
 	struct stats *report_stats;
 	int *rx_qid_to_stats_idx;
 	int *tx_qid_to_stats_idx;
@@ -257,9 +255,8 @@ gve_get_ethtool_stats(struct net_device *netdev,
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,14,0) || RHEL_VERSION_GTE(10,2) */
 
 	priv = netdev_priv(netdev);
-	adapter = priv->adapter;
 	num_tx_queues = gve_num_tx_queues(priv);
-	report_stats = priv->stats_report ? priv->stats_report->stats : NULL;
+	report_stats = priv->stats_report->stats;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7,0,0)
 	rx_qid_to_stats_idx = kmalloc_objs(int, priv->rx_cfg.num_queues);
 #else
@@ -293,8 +290,8 @@ gve_get_ethtool_stats(struct net_device *netdev,
 
 	for (rx_pkts = 0, rx_bytes = 0, rx_hsplit_pkt = 0,
 	     rx_skb_alloc_fail = 0, rx_buf_alloc_fail = 0,
-	     rx_critical_low_bufs = 0,
 	     rx_desc_err_dropped_pkt = 0, rx_hsplit_unsplit_pkt = 0,
+	     rx_critical_low_bufs = 0,
 	     xdp_tx_errors = 0, xdp_redirect_errors = 0,
 	     ring = 0;
 	     ring < priv->rx_cfg.num_queues; ring++) {
@@ -309,12 +306,12 @@ gve_get_ethtool_stats(struct net_device *netdev,
 				tmp_rx_bytes = rx->rbytes;
 				tmp_rx_skb_alloc_fail = rx->rx_skb_alloc_fail;
 				tmp_rx_buf_alloc_fail = rx->rx_buf_alloc_fail;
-				tmp_rx_critical_low_bufs =
-					rx->rx_critical_low_bufs;
 				tmp_rx_desc_err_dropped_pkt =
 					rx->rx_desc_err_dropped_pkt;
 				tmp_rx_hsplit_unsplit_pkt =
 					rx->rx_hsplit_unsplit_pkt;
+				tmp_rx_critical_low_bufs =
+					rx->rx_critical_low_bufs;
 				tmp_xdp_tx_errors = rx->xdp_tx_errors;
 				tmp_xdp_redirect_errors =
 					rx->xdp_redirect_errors;
@@ -325,9 +322,9 @@ gve_get_ethtool_stats(struct net_device *netdev,
 			rx_bytes += tmp_rx_bytes;
 			rx_skb_alloc_fail += tmp_rx_skb_alloc_fail;
 			rx_buf_alloc_fail += tmp_rx_buf_alloc_fail;
-			rx_critical_low_bufs += tmp_rx_critical_low_bufs;
 			rx_desc_err_dropped_pkt += tmp_rx_desc_err_dropped_pkt;
 			rx_hsplit_unsplit_pkt += tmp_rx_hsplit_unsplit_pkt;
+			rx_critical_low_bufs += tmp_rx_critical_low_bufs;
 			xdp_tx_errors += tmp_xdp_tx_errors;
 			xdp_redirect_errors += tmp_xdp_redirect_errors;
 		}
@@ -363,34 +360,37 @@ gve_get_ethtool_stats(struct net_device *netdev,
 	data[i++] = rx_buf_alloc_fail;
 	data[i++] = rx_desc_err_dropped_pkt;
 	data[i++] = rx_hsplit_unsplit_pkt;
+	data[i++] = rx_critical_low_bufs;
 	data[i++] = priv->interface_up_cnt;
 	data[i++] = priv->interface_down_cnt;
 	data[i++] = priv->reset_cnt;
 	data[i++] = priv->page_alloc_fail;
 	data[i++] = priv->dma_mapping_error;
 	data[i++] = priv->stats_report_trigger_cnt;
-	data[i++] = rx_critical_low_bufs;
-	data[i++] = priv->ptp_precise_xtstamps;
-	data[i++] = priv->ptp_fallback_xtstamps;
 	i = GVE_MAIN_STATS_LEN;
 
 	rx_base_stats_idx = 0;
 	max_rx_stats_idx = 0;
 	max_tx_stats_idx = 0;
-	stats_region_len = priv->stats_report_len - sizeof(struct gve_stats_report);
+	stats_region_len = priv->stats_report_len -
+				sizeof(struct gve_stats_report);
 	nic_stats_len = (NIC_RX_STATS_REPORT_NUM * priv->rx_cfg.num_queues +
 		NIC_TX_STATS_REPORT_NUM * num_tx_queues) * sizeof(struct stats);
-	if (unlikely((stats_region_len - nic_stats_len) % sizeof(struct stats))) {
+	if (unlikely((stats_region_len -
+				nic_stats_len) % sizeof(struct stats))) {
 		net_err_ratelimited("Starting index of NIC stats should be multiple of stats size");
 	} else {
-		/* For rx cross-reporting stats, start from nic rx stats in report */
+		/* For rx cross-reporting stats,
+		 * start from nic rx stats in report
+		 */
 		rx_base_stats_idx = (stats_region_len - nic_stats_len) /
 							sizeof(struct stats);
-		/* The boundary between driver stats and NIC stats shifts if there are
-		 * stopped queues
+		/* The boundary between driver stats and NIC stats
+		 * shifts if there are stopped queues
 		 */
-		rx_base_stats_idx += NIC_RX_STATS_REPORT_NUM * num_stopped_rxqs +
-			NIC_TX_STATS_REPORT_NUM * num_stopped_txqs;
+		rx_base_stats_idx += NIC_RX_STATS_REPORT_NUM *
+			num_stopped_rxqs + NIC_TX_STATS_REPORT_NUM *
+			num_stopped_txqs;
 		max_rx_stats_idx = NIC_RX_STATS_REPORT_NUM *
 			(priv->rx_cfg.num_queues - num_stopped_rxqs) +
 			rx_base_stats_idx;
@@ -399,26 +399,22 @@ gve_get_ethtool_stats(struct net_device *netdev,
 			max_rx_stats_idx;
 	}
 	/* Preprocess the stats report for rx, map queue id to start index */
-	if (report_stats) {
-		skip_nic_stats = false;
-		for (stats_idx = rx_base_stats_idx; stats_idx < max_rx_stats_idx;
-			stats_idx += NIC_RX_STATS_REPORT_NUM) {
-			u32 stat_name = be32_to_cpu(report_stats[stats_idx].stat_name);
-			u32 queue_id = be32_to_cpu(report_stats[stats_idx].queue_id);
+	skip_nic_stats = false;
+	for (stats_idx = rx_base_stats_idx; stats_idx < max_rx_stats_idx;
+		stats_idx += NIC_RX_STATS_REPORT_NUM) {
+		u32 stat_name = be32_to_cpu(report_stats[stats_idx].stat_name);
+		u32 queue_id = be32_to_cpu(report_stats[stats_idx].queue_id);
 
-			if (stat_name == 0) {
-				/* no stats written by NIC yet */
-				skip_nic_stats = true;
-				break;
-			}
-			if (queue_id < 0 || queue_id >= priv->rx_cfg.num_queues) {
-				net_err_ratelimited("Invalid rxq id in NIC stats\n");
-				continue;
-			}
-			rx_qid_to_stats_idx[queue_id] = stats_idx;
+		if (stat_name == 0) {
+			/* no stats written by NIC yet */
+			skip_nic_stats = true;
+			break;
 		}
-	} else {
-		skip_nic_stats = true;
+		if (queue_id < 0 || queue_id >= priv->rx_cfg.num_queues) {
+			net_err_ratelimited("Invalid rxq id in NIC stats\n");
+			continue;
+		}
+		rx_qid_to_stats_idx[queue_id] = stats_idx;
 	}
 	/* walk RX rings */
 	if (priv->rx) {
@@ -435,10 +431,10 @@ gve_get_ethtool_stats(struct net_device *netdev,
 				tmp_rx_hsplit_bytes = rx->rx_hsplit_bytes;
 				tmp_rx_skb_alloc_fail = rx->rx_skb_alloc_fail;
 				tmp_rx_buf_alloc_fail = rx->rx_buf_alloc_fail;
-				tmp_rx_critical_low_bufs =
-					rx->rx_critical_low_bufs;
 				tmp_rx_desc_err_dropped_pkt =
 					rx->rx_desc_err_dropped_pkt;
+				tmp_rx_critical_low_bufs =
+					rx->rx_critical_low_bufs;
 				tmp_xdp_tx_errors = rx->xdp_tx_errors;
 				tmp_xdp_redirect_errors =
 					rx->xdp_redirect_errors;
@@ -450,6 +446,7 @@ gve_get_ethtool_stats(struct net_device *netdev,
 			data[i++] = rx->rx_frag_flip_cnt;
 			data[i++] = rx->rx_frag_copy_cnt;
 			data[i++] = rx->rx_frag_alloc_cnt;
+			data[i++] = tmp_rx_critical_low_bufs;
 			/* rx dropped packets */
 			data[i++] = tmp_rx_skb_alloc_fail +
 				    tmp_rx_desc_err_dropped_pkt +
@@ -481,33 +478,28 @@ gve_get_ethtool_stats(struct net_device *netdev,
 			} while (u64_stats_fetch_retry(&priv->rx[ring].statss,
 						       start));
 			i += GVE_XDP_ACTIONS + 3; /* XDP rx counters */
-			data[i++] = tmp_rx_critical_low_bufs;
 		}
 	} else {
 		i += priv->rx_cfg.num_queues * NUM_GVE_RX_CNTS;
 	}
 
-	if (report_stats) {
-		skip_nic_stats = false;
-		/* NIC TX stats start right after NIC RX stats */
-		for (stats_idx = max_rx_stats_idx; stats_idx < max_tx_stats_idx;
-			stats_idx += NIC_TX_STATS_REPORT_NUM) {
-			u32 stat_name = be32_to_cpu(report_stats[stats_idx].stat_name);
-			u32 queue_id = be32_to_cpu(report_stats[stats_idx].queue_id);
+	skip_nic_stats = false;
+	/* NIC TX stats start right after NIC RX stats */
+	for (stats_idx = max_rx_stats_idx; stats_idx < max_tx_stats_idx;
+		stats_idx += NIC_TX_STATS_REPORT_NUM) {
+		u32 stat_name = be32_to_cpu(report_stats[stats_idx].stat_name);
+		u32 queue_id = be32_to_cpu(report_stats[stats_idx].queue_id);
 
-			if (stat_name == 0) {
-				/* no stats written by NIC yet */
-				skip_nic_stats = true;
-				break;
-			}
-			if (queue_id < 0 || queue_id >= num_tx_queues) {
-				net_err_ratelimited("Invalid txq id in NIC stats\n");
-				continue;
-			}
-			tx_qid_to_stats_idx[queue_id] = stats_idx;
+		if (stat_name == 0) {
+			/* no stats written by NIC yet */
+			skip_nic_stats = true;
+			break;
 		}
-	} else {
-		skip_nic_stats = true;
+		if (queue_id < 0 || queue_id >= num_tx_queues) {
+			net_err_ratelimited("Invalid txq id in NIC stats\n");
+			continue;
+		}
+		tx_qid_to_stats_idx[queue_id] = stats_idx;
 	}
 	/* walk TX rings */
 	if (priv->tx) {
@@ -537,10 +529,7 @@ gve_get_ethtool_stats(struct net_device *netdev,
 			data[i++] = tmp_tx_bytes;
 			data[i++] = tx->wake_queue;
 			data[i++] = tx->stop_queue;
-			if (gve_is_gqi(priv))
-				data[i++] = gve_tx_load_event_counter(priv, tx);
-			else
-				data[i++] = 0;
+			data[i++] = gve_tx_load_event_counter(priv, tx);
 			data[i++] = tx->dma_mapping_error;
 			/* stats from NIC */
 			stats_idx = tx_qid_to_stats_idx[ring];
@@ -571,27 +560,27 @@ gve_get_ethtool_stats(struct net_device *netdev,
 	kfree(rx_qid_to_stats_idx);
 	kfree(tx_qid_to_stats_idx);
 	/* AQ Stats */
-	data[i++] = adapter->adminq_prod_cnt;
-	data[i++] = adapter->adminq_cmd_fail;
-	data[i++] = adapter->adminq_timeouts;
-	data[i++] = adapter->adminq_describe_device_cnt;
-	data[i++] = adapter->adminq_cfg_device_resources_cnt;
-	data[i++] = adapter->adminq_register_page_list_cnt;
-	data[i++] = adapter->adminq_unregister_page_list_cnt;
-	data[i++] = adapter->adminq_create_tx_queue_cnt;
-	data[i++] = adapter->adminq_create_rx_queue_cnt;
-	data[i++] = adapter->adminq_destroy_tx_queue_cnt;
-	data[i++] = adapter->adminq_destroy_rx_queue_cnt;
-	data[i++] = adapter->adminq_dcfg_device_resources_cnt;
-	data[i++] = adapter->adminq_set_driver_parameter_cnt;
-	data[i++] = adapter->adminq_report_stats_cnt;
-	data[i++] = adapter->adminq_report_link_speed_cnt;
-	data[i++] = adapter->adminq_get_ptype_map_cnt;
-	data[i++] = adapter->adminq_query_flow_rules_cnt;
-	data[i++] = adapter->adminq_cfg_flow_rule_cnt;
-	data[i++] = adapter->adminq_cfg_rss_cnt;
-	data[i++] = adapter->adminq_query_rss_cnt;
-	data[i++] = adapter->adminq_report_nic_timestamp_cnt;
+	data[i++] = priv->adminq_prod_cnt;
+	data[i++] = priv->adminq_cmd_fail;
+	data[i++] = priv->adminq_timeouts;
+	data[i++] = priv->adminq_describe_device_cnt;
+	data[i++] = priv->adminq_cfg_device_resources_cnt;
+	data[i++] = priv->adminq_register_page_list_cnt;
+	data[i++] = priv->adminq_unregister_page_list_cnt;
+	data[i++] = priv->adminq_create_tx_queue_cnt;
+	data[i++] = priv->adminq_create_rx_queue_cnt;
+	data[i++] = priv->adminq_destroy_tx_queue_cnt;
+	data[i++] = priv->adminq_destroy_rx_queue_cnt;
+	data[i++] = priv->adminq_dcfg_device_resources_cnt;
+	data[i++] = priv->adminq_set_driver_parameter_cnt;
+	data[i++] = priv->adminq_report_stats_cnt;
+	data[i++] = priv->adminq_report_link_speed_cnt;
+	data[i++] = priv->adminq_get_ptype_map_cnt;
+	data[i++] = priv->adminq_query_flow_rules_cnt;
+	data[i++] = priv->adminq_cfg_flow_rule_cnt;
+	data[i++] = priv->adminq_cfg_rss_cnt;
+	data[i++] = priv->adminq_query_rss_cnt;
+	data[i++] = priv->adminq_report_nic_timestamp_cnt;
 }
 
 static void gve_get_channels(struct net_device *netdev,
@@ -662,11 +651,11 @@ static int gve_set_channels(struct net_device *netdev,
 
 static void gve_get_ringparam(struct net_device *netdev,
 			      struct ethtool_ringparam *cmd
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) || UBUNTU_VERSION_CODE >= UBUNTU_VERSION(5, 15, 0, 0)
 			      ,
 			      struct kernel_ethtool_ringparam *kernel_cmd,
 			      struct netlink_ext_ack *extack
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) || UBUNTU_VERSION_CODE >= UBUNTU_VERSION(5, 15, 0, 0) */
 			      )
 {
 	struct gve_priv *priv = netdev_priv(netdev);
@@ -676,9 +665,9 @@ static void gve_get_ringparam(struct net_device *netdev,
 	cmd->rx_pending = priv->rx_desc_cnt;
 	cmd->tx_pending = priv->tx_desc_cnt;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) || UBUNTU_VERSION_CODE >= UBUNTU_VERSION(5, 15, 0, 0)
 	kernel_cmd->rx_buf_len = priv->rx_cfg.packet_buffer_size;
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) || UBUNTU_VERSION_CODE >= UBUNTU_VERSION(5, 15, 0, 0) */
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0))
 	if (!gve_header_split_supported(priv))
@@ -690,8 +679,8 @@ static void gve_get_ringparam(struct net_device *netdev,
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0) */
 }
 
-static int gve_validate_req_ring_size(struct gve_priv *priv,
-				      u16 new_tx_desc_cnt, u16 new_rx_desc_cnt)
+static int gve_validate_req_ring_size(struct gve_priv *priv, u16 new_tx_desc_cnt,
+				      u16 new_rx_desc_cnt)
 {
 	/* check for valid range */
 	if (new_tx_desc_cnt < priv->min_tx_desc_cnt ||
@@ -709,19 +698,17 @@ static int gve_validate_req_ring_size(struct gve_priv *priv,
 	return 0;
 }
 
-static int
-gve_set_ring_sizes_config(struct gve_priv *priv, u16 new_tx_desc_cnt,
-			  u16 new_rx_desc_cnt,
-			  struct gve_tx_alloc_rings_cfg *tx_alloc_cfg,
-			  struct gve_rx_alloc_rings_cfg *rx_alloc_cfg)
+static int gve_set_ring_sizes_config(struct gve_priv *priv, u16 new_tx_desc_cnt,
+				     u16 new_rx_desc_cnt,
+				     struct gve_tx_alloc_rings_cfg *tx_alloc_cfg,
+				     struct gve_rx_alloc_rings_cfg *rx_alloc_cfg)
 {
 	if (new_tx_desc_cnt == priv->tx_desc_cnt &&
 	    new_rx_desc_cnt == priv->rx_desc_cnt)
 		return 0;
 
 	if (!priv->modify_ring_size_enabled) {
-		dev_err(&priv->pdev->dev,
-			"Modify ring size is not supported.\n");
+		dev_err(&priv->pdev->dev, "Modify ring size is not supported.\n");
 		return -EOPNOTSUPP;
 	}
 
@@ -735,11 +722,11 @@ gve_set_ring_sizes_config(struct gve_priv *priv, u16 new_tx_desc_cnt,
 
 static int gve_set_ringparam(struct net_device *netdev,
 			     struct ethtool_ringparam *cmd
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) || UBUNTU_VERSION_CODE >= UBUNTU_VERSION(5, 15, 0, 0)
 			     ,
 			     struct kernel_ethtool_ringparam *kernel_cmd,
 			     struct netlink_ext_ack *extack
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) || UBUNTU_VERSION_CODE >= UBUNTU_VERSION(5, 15, 0, 0) */
 			     )
 {
 	struct gve_tx_alloc_rings_cfg tx_alloc_cfg = {0};
@@ -748,11 +735,11 @@ static int gve_set_ringparam(struct net_device *netdev,
 	int err = 0;
 
 	gve_get_curr_alloc_cfgs(priv, &tx_alloc_cfg, &rx_alloc_cfg);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) || UBUNTU_VERSION_CODE >= UBUNTU_VERSION(5, 15, 0, 0)
 
 	err = gve_set_rx_buf_len_config(priv, kernel_cmd->rx_buf_len, extack,
 					&rx_alloc_cfg);
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) || UBUNTU_VERSION_CODE >= UBUNTU_VERSION(5, 15, 0, 0) */
 	if (err)
 		return err;
 
@@ -789,7 +776,7 @@ static int gve_user_reset(struct net_device *netdev, u32 *flags)
 
 	if (*flags == ETH_RESET_ALL) {
 		*flags = 0;
-		return gve_reset(priv);
+		return gve_reset(priv, false);
 	}
 
 	return -EOPNOTSUPP;
@@ -956,19 +943,12 @@ static int gve_get_link_ksettings(struct net_device *netdev,
 	struct gve_priv *priv = netdev_priv(netdev);
 	int err = 0;
 
-	if (priv->link_speed == 0) {
-		const struct gve_ctrl_ops *ops = priv->adapter->ctrl_ops;
-
-		if (ops->report_link_speed)
-			err = ops->report_link_speed(priv->adapter);
-		else
-			err = -ENOENT;
-	}
+	if (priv->link_speed == 0)
+		err = priv->ctrl_ops->report_link_speed(priv);
 
 	cmd->base.speed = priv->link_speed;
 
 	cmd->base.duplex = DUPLEX_FULL;
-
 	return err;
 }
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0) */
@@ -1071,7 +1051,6 @@ static u32 gve_get_rx_ring_count(struct net_device *netdev)
 static int gve_get_rxnfc(struct net_device *netdev, struct ethtool_rxnfc *cmd, u32 *rule_locs)
 {
 	struct gve_priv *priv = netdev_priv(netdev);
-	const struct gve_ctrl_ops *ops = priv->adapter->ctrl_ops;
 	int err = 0;
 
 	switch (cmd->cmd) {
@@ -1080,16 +1059,15 @@ static int gve_get_rxnfc(struct net_device *netdev, struct ethtool_rxnfc *cmd, u
 		break;
 #endif /* LINUX_VERSION_CODE < KERNEL_VERSION(7,0,0) */
 	case ETHTOOL_GRXCLSRLCNT:
-		if (!priv->max_flow_rules || !ops->query_flow_rules)
+		if (!priv->max_flow_rules)
 			return -EOPNOTSUPP;
 
-		err = ops->query_flow_rules(priv->adapter,
-					    GVE_FLOW_RULE_QUERY_STATS, 0);
+		err = gve_adminq_query_flow_rules(priv, GVE_FLOW_RULE_QUERY_STATS, 0);
 		if (err)
 			return err;
 
 		cmd->rule_cnt = priv->num_flow_rules;
-		cmd->data = priv->max_flow_rules | RX_CLS_LOC_SPECIAL;
+		cmd->data = priv->max_flow_rules;
 		break;
 	case ETHTOOL_GRXCLSRULE:
 		err = gve_get_flow_rule_entry(priv, cmd);
@@ -1160,7 +1138,6 @@ static void gve_get_rss_config_cache(struct gve_priv *priv, u32 *indir,
 static int gve_get_rxfh(struct net_device *netdev, struct ethtool_rxfh_param *rxfh)
 {
 	struct gve_priv *priv = netdev_priv(netdev);
-	const struct gve_ctrl_ops *ops = priv->adapter->ctrl_ops;
 
 	if (!priv->rss_key_size || !priv->rss_lut_size)
 		return -EOPNOTSUPP;
@@ -1170,10 +1147,7 @@ static int gve_get_rxfh(struct net_device *netdev, struct ethtool_rxfh_param *rx
 		return 0;
 	}
 
-	if (!ops->query_rss)
-		return -EOPNOTSUPP;
-
-	return ops->query_rss(priv->adapter, rxfh);
+	return gve_adminq_query_rss_config(priv, rxfh);
 }
 #else /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,8,0) || RHEL_VERSION_GTE(9,5) */
 static int gve_get_rxfh(struct net_device *netdev, u32 *indir, u8 *key,
@@ -1229,7 +1203,7 @@ static int gve_set_rxfh(struct net_device *netdev, struct ethtool_rxfh_param *rx
 	if (!priv->rss_key_size || !priv->rss_lut_size)
 		return -EOPNOTSUPP;
 
-	err = gve_configure_rss(priv, rxfh);
+	err = gve_adminq_configure_rss(priv, rxfh);
 	if (err) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4,12,0)
 		NL_SET_ERR_MSG_MOD(extack, "Fail to configure RSS config");
@@ -1273,9 +1247,12 @@ static int gve_get_ts_info(struct net_device *netdev
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,11,0) || RHEL_VERSION_GTE(9,6) */
 			   )
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,9,0)
 	struct gve_priv *priv = netdev_priv(netdev);
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,9,0) */
 
 	ethtool_op_get_ts_info(netdev, info);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,9,0)
 
 	if (gve_is_clock_enabled(priv)) {
 		info->so_timestamping |= SOF_TIMESTAMPING_RX_HARDWARE |
@@ -1284,8 +1261,10 @@ static int gve_get_ts_info(struct net_device *netdev
 		info->rx_filters |= BIT(HWTSTAMP_FILTER_NONE) |
 				    BIT(HWTSTAMP_FILTER_ALL);
 
-		info->phc_index = ptp_clock_index(priv->ptp->clock);
+		if (priv->ptp)
+			info->phc_index = ptp_clock_index(priv->ptp->clock);
 	}
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,9,0) */
 
 	return 0;
 }
@@ -1293,17 +1272,17 @@ static int gve_get_ts_info(struct net_device *netdev
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(6,8,0))
 #define ETHTOOL_RING_USE_TCP_DATA_SPLIT 0
 #endif /* LINUX_VERSION_CODE < KERNEL_VERSION(6,8,0) */
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5,17,0) && RHEL_RELEASE_CODE == 0) || RHEL_VERSION_LT(8, 7)
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(5,17,0) && RHEL_RELEASE_CODE == 0 && UBUNTU_VERSION_CODE < UBUNTU_VERSION(5, 15, 0, 0)) || RHEL_VERSION_LT(8, 7)
 #define ETHTOOL_RING_USE_RX_BUF_LEN 0
-#endif /* (LINUX_VERSION_CODE < KERNEL_VERSION(5,17,0) && RHEL_RELEASE_CODE == 0) || RHEL_VERSION_LT(8, 7) */
+#endif /* (LINUX_VERSION_CODE < KERNEL_VERSION(5,17,0) && RHEL_RELEASE_CODE == 0 && UBUNTU_VERSION_CODE < UBUNTU_VERSION(5, 15, 0, 0)) || RHEL_VERSION_LT(8, 7) */
 const struct ethtool_ops gve_ethtool_ops = {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5,7,0)
 	.supported_coalesce_params = ETHTOOL_COALESCE_USECS,
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,7,0) */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) || UBUNTU_VERSION_CODE >= UBUNTU_VERSION(5, 15, 0, 0)
 	.supported_ring_params = ETHTOOL_RING_USE_TCP_DATA_SPLIT |
 				 ETHTOOL_RING_USE_RX_BUF_LEN,
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5,17,0) || RHEL_VERSION_GTE(8, 7) || UBUNTU_VERSION_CODE >= UBUNTU_VERSION(5, 15, 0, 0) */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7,2,0)
 				 .op_needs_rtnl = ETHTOOL_OP_NEEDS_RTNL_SCHANNELS |
 				 ETHTOOL_OP_NEEDS_RTNL_SRINGPARAM |

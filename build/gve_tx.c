@@ -20,8 +20,7 @@ static inline void gve_tx_put_doorbell(struct gve_priv *priv,
 				       struct gve_queue_resources *q_resources,
 				       u32 val)
 {
-	iowrite32be(val,
-		    &priv->db_adminq_bar2[be32_to_cpu(q_resources->db_index)]);
+	iowrite32be(val, &priv->db_bar2[be32_to_cpu(q_resources->db_index)]);
 }
 
 void gve_xdp_tx_flush(struct gve_priv *priv, u32 xdp_qid)
@@ -263,7 +262,7 @@ void gve_tx_start_ring_gqi(struct gve_priv *priv, int idx)
 	gve_tx_add_to_block(priv, idx);
 
 	tx->netdev_txq = netdev_get_tx_queue(priv->dev, idx);
-	gve_add_napi(priv, ntfy_idx, idx, gve_napi_poll);
+	gve_add_napi(priv, ntfy_idx, gve_napi_poll);
 }
 
 static int gve_tx_alloc_ring_gqi(struct gve_priv *priv,
@@ -878,7 +877,7 @@ int gve_xdp_xmit_gqi(struct net_device *dev, int n, struct xdp_frame **frames,
 	if (unlikely(flags & ~XDP_XMIT_FLAGS_MASK) || !priv->xdp_prog)
 		return -EINVAL;
 
-	if (!gve_get_napi_enabled(priv->adapter))
+	if (!gve_get_napi_enabled(priv))
 		return -ENETDOWN;
 
 	qid = gve_xdp_tx_queue_id(priv,

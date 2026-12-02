@@ -14,6 +14,11 @@
 #define GVE_TX_MAX_HDR_SIZE_DQO 255
 #define GVE_TX_MIN_TSO_MSS_DQO 88
 
+/* HW limit. This also has to fit in the 14 bits of the mss field of
+ * struct gve_tx_tso_context_desc_dqo.
+ */
+#define GVE_TX_MAX_TSO_MSS_DQO 9728
+
 #ifndef __LITTLE_ENDIAN_BITFIELD
 #error "Only little endian supported"
 #endif
@@ -73,13 +78,12 @@ static_assert(sizeof(struct gve_tx_context_cmd_dtype) == 2);
  */
 struct gve_tx_tso_context_desc_dqo {
 	/* The L4 payload bytes that should be segmented. */
-	u32 tso_total_len: 18;
-	u32 reserved0: 6;
+	u32 tso_total_len: 24;
 	u32 flex10: 8;
 
 	/* Max segment size in TSO excluding headers. */
 	u16 mss: 14;
-	u16 reserved1: 2;
+	u16 reserved: 2;
 
 	u8 header_len; /* Header length to use for TSO offload */
 	u8 flex11;

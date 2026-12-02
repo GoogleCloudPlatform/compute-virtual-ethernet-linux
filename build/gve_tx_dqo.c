@@ -343,7 +343,7 @@ void gve_tx_start_ring_dqo(struct gve_priv *priv, int idx)
 
 	if (idx < priv->tx_cfg.num_queues)
 		tx->netdev_txq = netdev_get_tx_queue(priv->dev, idx);
-	gve_add_napi(priv, ntfy_idx, idx, gve_napi_poll_dqo);
+	gve_add_napi(priv, ntfy_idx, gve_napi_poll_dqo);
 }
 
 static int gve_tx_alloc_ring_dqo(struct gve_priv *priv,
@@ -413,16 +413,21 @@ static int gve_tx_alloc_ring_dqo(struct gve_priv *priv,
 
 	/* Only alloc xsk pool for XDP queues */
 	if (idx >= cfg->qcfg->num_queues && cfg->num_xdp_rings) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,18,0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7,0,0)
 		tx->dqo.xsk_reorder_queue =
-			kvcalloc(tx->dqo.complq_mask + 1,
-				 sizeof(tx->dqo.xsk_reorder_queue[0]),
-				 GFP_KERNEL);
+			kvzalloc_objs(tx->dqo.xsk_reorder_queue[0],
+				      tx->dqo.complq_mask + 1);
+#else
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,18,0)
+		tx->dqo.xsk_reorder_queue = kvcalloc(tx->dqo.complq_mask + 1,
+						     sizeof(*tx->dqo.xsk_reorder_queue),
+						     GFP_KERNEL);
 #else /* LINUX_VERSION_CODE >= KERNEL_VERSION(4,18,0) */
 		tx->dqo.xsk_reorder_queue = kcalloc(tx->dqo.complq_mask + 1,
-						    sizeof(tx->dqo.xsk_reorder_queue[0]),
+						    sizeof(*tx->dqo.xsk_reorder_queue),
 						    GFP_KERNEL);
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(4,18,0) */
+#endif
 		if (!tx->dqo.xsk_reorder_queue)
 			goto err;
 	}
@@ -653,28 +658,33 @@ static int gve_prep_tso(struct sk_buff *skb)
 	int header_len;
 	int err;
 
-	/* Note: HW requires MSS (gso_size) to be <= 9728 and the total length
-	 * of the TSO to be <= 262143.
+	/* Note: HW requires the total length of the TSO to be <= 262143,
+	 * this is enforced by netif_set_tso_max_size().
 	 *
-	 * However, we don't validate these because:
-	 * - Hypervisor enforces a limit of 9K MTU
-	 * - Kernel will not produce a TSO larger than 64k
+	 * MSS (gso_size) can not be trusted: packets forwarded from a tap or
+	 * injected by a packet socket can carry an arbitrary value, while the
+	 * mss field of the TSO context descriptor is only 14 bits wide.
+	 *
+	 * A too big MSS is dropped here instead of being rejected from
+	 * gve_features_check_dqo(), because software segmentation would
+	 * produce packets larger than the device can send.
 	 */
-
-	if (unlikely(shinfo->gso_size < GVE_TX_MIN_TSO_MSS_DQO))
+	if (unlikely(shinfo->gso_size > GVE_TX_MAX_TSO_MSS_DQO))
 		return -1;
 
 	/* Needed because we will modify header. */
 	err = skb_cow_head(skb, 0);
 	if (err < 0)
 		return err;
+	shinfo = skb_shinfo(skb);
 
 	l4_start = skb_transport_offset(skb);
 	paylen = skb->len - l4_start;
 
-	switch (shinfo->gso_type) {
-	case SKB_GSO_TCPV4:
-	case SKB_GSO_TCPV6:
+	/* gso_type is a bitmask: SKB_GSO_DODGY, SKB_GSO_TCP_ECN and
+	 * SKB_GSO_TCP_FIXEDID may be set alongside the protocol bit.
+	 */
+	if (shinfo->gso_type & (SKB_GSO_TCPV4 | SKB_GSO_TCPV6)) {
 		tcp = tcp_hdr(skb);
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0))
 		csum_replace_by_diff(&tcp->check,
@@ -687,8 +697,7 @@ static int gve_prep_tso(struct sk_buff *skb)
 #else
 		header_len = skb_transport_offset(skb) + tcp_hdrlen(skb);
 #endif
-		break;
-	case SKB_GSO_UDP_L4:
+	} else if (shinfo->gso_type & SKB_GSO_UDP_L4) {
 		udp = udp_hdr(skb);
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0))
 		csum_replace_by_diff(&udp->check,
@@ -697,8 +706,7 @@ static int gve_prep_tso(struct sk_buff *skb)
 		udp->check = csum_fold(csum_add((__force __wsum)htonl(paylen), ~csum_unfold(udp->check)));
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0) */
 		header_len = sizeof(struct udphdr) + l4_start;
-		break;
-	default:
+	} else {
 		return -EINVAL;
 	}
 
@@ -1010,16 +1018,26 @@ static bool gve_can_send_tso(const struct sk_buff *skb)
 {
 	const int max_bufs_per_seg = GVE_TX_MAX_DATA_DESCS - 1;
 	const struct skb_shared_info *shinfo = skb_shinfo(skb);
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,0,0))
-	const int header_len = skb_tcp_all_headers(skb);
-#else
-	const int header_len = skb_checksum_start_offset(skb) + tcp_hdrlen(skb);
-#endif
 	const int gso_size = shinfo->gso_size;
 	int cur_seg_num_bufs;
 	int prev_frag_size;
 	int cur_seg_size;
+	int header_len;
 	int i;
+
+	if (unlikely(gso_size < GVE_TX_MIN_TSO_MSS_DQO))
+		return false;
+
+	/* Must match the header length programmed by gve_prep_tso(). */
+	if (skb_is_gso_tcp(skb)) {
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,0,0))
+		header_len = skb_tcp_all_headers(skb);
+#else
+		header_len = skb_transport_offset(skb) + tcp_hdrlen(skb);
+#endif
+	}
+	else
+		header_len = skb_transport_offset(skb) + sizeof(struct udphdr);
 
 	cur_seg_size = skb_headlen(skb) - header_len;
 	prev_frag_size = skb_headlen(skb);
@@ -1062,7 +1080,17 @@ netdev_features_t gve_features_check_dqo(struct sk_buff *skb,
 					 struct net_device *dev,
 					 netdev_features_t features)
 {
-	if (skb_is_gso(skb) && !gve_can_send_tso(skb))
+	if (!skb_is_gso(skb))
+		return features;
+
+	/* Keep the GSO bits for a too big MSS, so that gve_prep_tso() drops
+	 * the packet: software segmentation would give packets larger than
+	 * the device can send.
+	 */
+	if (skb_shinfo(skb)->gso_size > GVE_TX_MAX_TSO_MSS_DQO)
+		return features;
+
+	if (!gve_can_send_tso(skb))
 		return features & ~NETIF_F_GSO_MASK;
 
 	return features;
@@ -1079,9 +1107,9 @@ static int gve_try_tx_skb(struct gve_priv *priv, struct gve_tx_ring *tx,
 	int num_buffer_descs;
 	int total_num_descs;
 
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,2,1) && LINUX_VERSION_CODE < KERNEL_VERSION(7,0,0) && !RHEL_VERSION_GTE(10,3))
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,2,1) && LINUX_VERSION_CODE < KERNEL_VERSION(7,0,0))
 	if (skb_is_gso(skb) && unlikely(ipv6_hopopt_jumbo_remove(skb))) goto drop;
-#endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(6,2,1) && LINUX_VERSION_CODE < KERNEL_VERSION(7,0,0) && !RHEL_VERSION_GTE(10,3)) */
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,2,1) && LINUX_VERSION_CODE < KERNEL_VERSION(7,0,0) */
 	if (tx->dqo.qpl) {
 		/* We do not need to verify the number of buffers used per
 		 * packet or per segment in case of TSO as with 2K size buffers

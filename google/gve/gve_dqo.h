@@ -69,10 +69,10 @@ static inline void
 gve_tx_put_doorbell_dqo(const struct gve_priv *priv,
 			const struct gve_queue_resources *q_resources, u32 val)
 {
-	struct gve_adapter *adapter = priv->adapter;
+	u64 index;
 
-	if (adapter->ctrl_ops->write_q_doorbell)
-		adapter->ctrl_ops->write_q_doorbell(adapter, q_resources, val);
+	index = be32_to_cpu(q_resources->db_index);
+	iowrite32(val, &priv->db_bar2[index]);
 }
 
 /* Builds register value to write to DQO IRQ doorbell to enable with specified
@@ -95,10 +95,9 @@ static inline void
 gve_write_irq_doorbell_dqo(const struct gve_priv *priv,
 			   const struct gve_notify_block *block, u32 val)
 {
-	struct gve_adapter *adapter = priv->adapter;
+	u32 index = be32_to_cpu(*block->irq_db_index);
 
-	if (adapter->ctrl_ops->write_irq_doorbell_dqo)
-		adapter->ctrl_ops->write_irq_doorbell_dqo(adapter, block, val);
+	iowrite32(val, &priv->db_bar2[index]);
 }
 
 /* Sets interrupt throttling interval and enables interrupt

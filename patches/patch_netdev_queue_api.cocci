@@ -12,25 +12,19 @@ static const struct netdev_queue_mgmt_ops gve_queue_mgmt_ops = {
 };
 +#endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0)) */
 
-@ exists @
+@@
 identifier dev;
 @@
-static int gve_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
-{
-	...
 +#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0))
 	dev->queue_mgmt_ops = &gve_queue_mgmt_ops;
 +#endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0)) */
-	...
-}
-
 
 @@
 parameter P1, P2, P3, P4;
 @@
 +#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0))
 static int gve_rx_queue_mem_alloc(P1
-+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7,0,0)
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7,0,0) || (LINUX_VERSION_CODE >= KERNEL_VERSION(6,18,45) && LINUX_VERSION_CODE < KERNEL_VERSION(6,19,0))
                                   ,P2
 +#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(7,0,0) */
                                   ,P3, P4)
@@ -53,7 +47,7 @@ parameter P1, P2, P3, P4;
 @@
 +#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,10,0))
 static int gve_rx_queue_start(P1
-+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7,0,0)
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7,0,0) || (LINUX_VERSION_CODE >= KERNEL_VERSION(6,18,45) && LINUX_VERSION_CODE < KERNEL_VERSION(6,19,0))
                                   ,P2
 +#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(7,0,0) */
                                   ,P3, P4)
